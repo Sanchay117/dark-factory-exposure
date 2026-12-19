@@ -25,35 +25,14 @@ func (w *World) Plan(day, slots int) (Plan, *Err) {
 
 // PlanOptions tunes the optimizer; DefaultOptions is what Plan uses.
 type PlanOptions struct {
-	ExtraHorizon int  // days added to each deployment's wait for its next window
-	Proactive    bool // spend spare slots moving deployments to safe newer releases
+	GapMult      int  // next-window waits counted in the cost of deferring an upgrade
+	ExtraHorizon int  // days added to that wait
+	Proactive    bool // spend otherwise unused slots moving pairs to their newest clean release
 	ExploitMean  int  // expected days from publication to exploitation, for likelihood
 }
 
-// DefaultOptions are the optimizer settings Plan uses.
-var DefaultOptions = PlanOptions{ExtraHorizon: 0, Proactive: true, ExploitMean: 10}
-
-// cover lists, per released version of a package, the advisories whose ranges contain it.
-type cover struct {
-	p   *pkgState
-	adv [][]*advisory
-}
-
-func (w *World) covers() map[string]*cover {
-	out := make(map[string]*cover, len(w.pkgs))
-	for name, p := range w.pkgs {
-		c := &cover{p: p, adv: make([][]*advisory, len(p.versions))}
-		for _, a := range p.advs {
-			for i, v := range p.versions {
-				if a.covers(v) {
-					c.adv[i] = append(c.adv[i], a)
-				}
-			}
-		}
-		out[name] = c
-	}
-	return out
-}
+// DefaultOptions are the optimizer settings Plan uses, the best on the stage-1 bench.
+var DefaultOptions = PlanOptions{GapMult: 1, ExtraHorizon: 7, ExploitMean: 10}
 
 // BaselinePlan is the starting policy of spec §14, for comparison. It records nothing.
 func (w *World) BaselinePlan(day, slots int) Plan {
@@ -105,7 +84,7 @@ func (w *World) BaselinePlan(day, slots int) Plan {
 }
 
 // survival[k] is 1e6 x P(an exploitation, when it comes, comes more than k days after
-// publication) for the expected delay mean, an exponential.
+// publication), for an exponential delay of the given mean.
 func survival(mean int) []int64 {
 	if mean < 1 {
 		mean = 1
@@ -134,7 +113,8 @@ func (sc *scorer) surv(k int) int64 {
 }
 
 // expected is 1000 x the expected weight on day t of an exposure to a with fix-by day fixBy
-// at criticality crit, given what is known on sc.day.
+// at criticality crit, given what is known on sc.day: an advisory not yet flagged is
+// exploited later with its likelihood, conditioned on not having been so far.
 func (sc *scorer) expected(a *advisory, crit, fixBy, t int) int64 {
 	var mult int64 // x1000
 	if a.exploited != nil && *a.exploited <= sc.day {
@@ -174,8 +154,41 @@ func nextWindow(mask uint8, day int) int {
 	return 7
 }
 
+// cover holds, for one package, the advisories containing each released version and the
+// cost of a fresh exposure to each advisory, per (criticality, horizon).
+type cover struct {
+	p     *pkgState
+	hits  [][]int32 // per version index: indices into p.advs
+	fresh map[[2]int][]int64
+}
+
+func newCover(p *pkgState) *cover {
+	c := &cover{p: p, hits: make([][]int32, len(p.versions)), fresh: map[[2]int][]int64{}}
+	for j, a := range p.advs {
+		for i, v := range p.versions {
+			if a.covers(v) {
+				c.hits[i] = append(c.hits[i], int32(j))
+			}
+		}
+	}
+	return c
+}
+
+func (c *cover) freshCosts(sc *scorer, crit, h int) []int64 {
+	k := [2]int{crit, h}
+	if v, ok := c.fresh[k]; ok {
+		return v
+	}
+	v := make([]int64, len(c.p.advs))
+	for j, a := range c.p.advs {
+		v[j] = sc.cost(a, crit, FixBy(sc.day, a.sev), h)
+	}
+	c.fresh[k] = v
+	return v
+}
+
 type candidate struct {
-	class   int   // 0: closes weight, 1: proactive, 2: rule-4 pair with no net gain
+	class   int   // 0: removes weight, 1: rule-4 pair without net gain, 2: proactive
 	score   int64 // higher first within a class
 	dep     string
 	pkg     string
@@ -184,79 +197,81 @@ type candidate struct {
 
 // Propose computes the plan for day without recording it.
 //
-// Every (deployment, package) pair of a deployment in its window is a candidate for one
-// upgrade. For each, the target is the released newer version with the largest expected
-// weight removed, counting both the exposures it closes and any it would open, over the
-// days until the deployment's next window (what waiting costs). Pairs that remove weight
-// go first, highest first; then, with Proactive, pairs whose newest clean release moves
-// them off old versions; then pairs that rule 4 still requires. Ties go to the lower
-// deployment_id, then package.
+// Every (deployment, package) pair of a deployment in its window can take one upgrade. For
+// each pair the target is the released newer version that removes the most expected weight,
+// counting the exposures it closes and any it would open, over the days until the
+// deployment's next window plus ExtraHorizon (what deferring costs); ties go to the newer
+// release. Expected weight counts criticality, severity, the x5 once overdue, and the x10 of
+// exploitation, certain once flagged and otherwise expected from the advisory's likelihood.
+// Pairs that remove weight go first, most first; then pairs rule 4 still requires; then,
+// with Proactive, moves to the newest clean release. Ties go to the lower deployment_id,
+// then package. All arithmetic is on integers, so the plan is deterministic.
 func (w *World) Propose(day, slots int, opt PlanOptions) Plan {
 	plan := Plan{Day: day, Slots: slots, Upgrades: []Upgrade{}}
 	if slots == 0 {
 		return plan
 	}
 	sc := &scorer{day: day, s: survival(opt.ExploitMean)}
-	covs := w.covers()
+	covs := map[string]*cover{}
 	var cands []candidate
+	var pc []int64
+	var open []bool
 	for _, depID := range w.depOrder {
 		d := w.deps[depID]
 		if !inWindow(d.winMask, day) {
 			continue
 		}
-		h := nextWindow(d.winMask, day) + opt.ExtraHorizon
+		h := max(1, opt.GapMult*nextWindow(d.winMask, day)+opt.ExtraHorizon)
 		for _, name := range sortedKeys(d.pkgs) {
-			cur := d.pkgs[name]
+			p := w.pkgs[name]
+			from := p.newerFrom(d.pkgs[name])
+			if from >= len(p.versions) {
+				continue
+			}
 			c := covs[name]
 			if c == nil {
-				continue
+				c = newCover(p)
+				covs[name] = c
 			}
-			from := c.p.newerFrom(cur)
-			if from >= len(c.p.versions) {
-				continue
-			}
-			var openHere []*exposure
+			pc = append(pc[:0], c.freshCosts(sc, d.crit, h)...)
+			open = append(open[:0], make([]bool, len(p.advs))...)
 			var held int64
-			for _, a := range c.p.advs {
+			nOpen := 0
+			for j, a := range p.advs {
 				if e := d.open[a.id]; e != nil {
-					openHere = append(openHere, e)
-					held += sc.cost(a, d.crit, e.fixBy, h)
+					pc[j] = sc.cost(a, d.crit, e.fixBy, h)
+					open[j] = true
+					held += pc[j]
+					nOpen++
 				}
 			}
 			bestGain, best, closes := int64(math.MinInt64), -1, false
-			for i := from; i < len(c.p.versions); i++ {
+			for i := from; i < len(p.versions); i++ {
 				var stays int64
 				kept := 0
-				for _, a := range c.adv[i] {
-					if e := d.open[a.id]; e != nil {
-						stays += sc.cost(a, d.crit, e.fixBy, h)
+				for _, j := range c.hits[i] {
+					stays += pc[j]
+					if open[j] {
 						kept++
-					} else {
-						stays += sc.cost(a, d.crit, FixBy(day, a.sev), h)
 					}
 				}
-				if kept < len(openHere) {
+				if kept < nOpen {
 					closes = true
 				}
-				gain := held - stays
-				if gain >= bestGain { // ties go to the newer release
+				if gain := held - stays; gain >= bestGain { // ties go to the newer release
 					bestGain, best = gain, i
 				}
 			}
-			cand := candidate{dep: depID, pkg: name, version: c.p.versions[best].String()}
+			cand := candidate{dep: depID, pkg: name, version: p.versions[best].String(), score: bestGain}
 			switch {
 			case closes && bestGain > 0:
-				cand.class, cand.score = 0, bestGain
-			case !closes && opt.Proactive && len(openHere) == 0 && bestGain == 0:
-				newest := len(c.p.versions) - 1
-				if len(c.adv[newest]) != 0 {
-					continue
-				}
-				cand.version = c.p.versions[newest].String()
-				cand.class = 1
-				cand.score = int64(d.crit) * int64(len(c.p.advs)+1) * int64(newest-from+1)
+				cand.class = 0
 			case closes:
-				cand.class, cand.score = 2, bestGain
+				cand.class = 1
+			case opt.Proactive && nOpen == 0 && len(c.hits[len(p.versions)-1]) == 0:
+				newest := len(p.versions) - 1
+				cand.class, cand.version = 2, p.versions[newest].String()
+				cand.score = int64(d.crit) * int64(len(p.advs)+1) * int64(newest-from+1)
 			default:
 				continue
 			}
