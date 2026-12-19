@@ -14,15 +14,32 @@ func (k pkgKey) less(o pkgKey) bool {
 	return k.name < o.name
 }
 
+// setting is a deployment's criticality and windows from day on.
+type setting struct {
+	day     int
+	crit    int
+	windows []int // as given
+	mask    uint8
+}
+
+// scanRec is what a scan on day reported; pkgs is never changed after it is recorded.
+type scanRec struct {
+	day  int
+	pkgs map[pkgKey]Version
+}
+
 type deployment struct {
 	id, team string
 	crit     int
-	windows  []int // as given
+	windows  []int
 	winMask  uint8
 	pkgs     map[pkgKey]Version // what the latest scan reported, as written
 	lastScan *int
 	open     map[string]*exposure // advisory id -> open exposure
 	freezes  [][2]int             // [from, until]
+	settings []setting            // every criticality and windows, oldest first
+	scans    []scanRec            // every scan, oldest first
+	hist     []*exposure          // every exposure ever opened, oldest first
 }
 
 func (d *deployment) frozen(day int) bool {
@@ -39,11 +56,34 @@ func (d *deployment) available(day int) bool {
 	return inWindow(d.winMask, day) && !d.frozen(day)
 }
 
+// settingAt is the deployment's setting at the end of day.
+func (d *deployment) settingAt(day int) setting {
+	i := sort.Search(len(d.settings), func(i int) bool { return d.settings[i].day > day })
+	if i == 0 {
+		return d.settings[0]
+	}
+	return d.settings[i-1]
+}
+
+// scanAt is the latest scan up to the end of day, or nil.
+func (d *deployment) scanAt(day int) *scanRec {
+	i := sort.Search(len(d.scans), func(i int) bool { return d.scans[i].day > day })
+	if i == 0 {
+		return nil
+	}
+	return &d.scans[i-1]
+}
+
 type exposure struct {
 	adv     *advisory
 	version Version // as the latest scan wrote it
 	opened  int
 	fixBy   int
+	closed  int // day it stopped holding, or -1 while open
+}
+
+func (e *exposure) openAt(day int) bool {
+	return e.opened <= day && (e.closed < 0 || e.closed > day)
 }
 
 type advisory struct {
@@ -65,10 +105,20 @@ func (a *advisory) covers(v Version) bool {
 	return false
 }
 
+func (a *advisory) exploitedBy(day int) bool { return a.exploited != nil && *a.exploited <= day }
+
+// req is one requirement of a release.
+type req struct {
+	key  pkgKey
+	rng  Range
+	wire RangeWire // as published
+}
+
 type release struct {
 	key     pkgKey
 	v       Version // as released
 	day     int
+	reqs    []req
 	yanked  bool
 	yankDay int
 }
@@ -105,6 +155,7 @@ type World struct {
 	freezes  []Freeze // in order given
 	plans    map[int]Plan
 	planDays []int // order planned
+	floor    int   // no history before this day (after importing an older service's state)
 }
 
 // New returns an empty world.
@@ -124,6 +175,7 @@ func (w *World) clear() {
 	w.freezes = nil
 	w.plans = map[int]Plan{}
 	w.planDays = nil
+	w.floor = 0
 }
 
 func (w *World) pkg(k pkgKey) *pkgState {
@@ -133,6 +185,14 @@ func (w *World) pkg(k pkgKey) *pkgState {
 		w.pkgs[k] = p
 	}
 	return p
+}
+
+// releaseOf is the release a deployment running v of k runs, or nil.
+func (w *World) releaseOf(k pkgKey, v Version) *release {
+	if p := w.pkgs[k]; p != nil {
+		return p.find(v)
+	}
+	return nil
 }
 
 func validWindows(ws []int) (uint8, bool) {
@@ -150,6 +210,25 @@ func validWindows(ws []int) (uint8, bool) {
 }
 
 func inWindow(mask uint8, day int) bool { return mask&(1<<(day%7)) != 0 }
+
+// HistoryFloor is the first day that can be read back with as_of.
+func (w *World) HistoryFloor() int { return w.floor }
+
+// SetHistoryFloor raises the first day that can be read back, as after importing the state
+// of a service that kept no history.
+func (w *World) SetHistoryFloor(day int) {
+	if day > w.floor {
+		w.floor = day
+	}
+}
+
+// CheckAsOf refuses an as_of outside the floor and the highest accepted day now.
+func (w *World) CheckAsOf(now, asOf int) *Err {
+	if asOf < w.floor || asOf > now || asOf < 0 {
+		return invalid("as_of must be a day from the first recorded day to the highest accepted day")
+	}
+	return nil
+}
 
 // Reset replaces all state with the given deployments.
 func (w *World) Reset(deps []DeploymentInit) *Err {
@@ -169,9 +248,10 @@ func (w *World) Reset(deps []DeploymentInit) *Err {
 		if !ok {
 			return invalid("bad windows")
 		}
+		windows := append([]int(nil), d.Windows...)
 		built[d.DeploymentID] = &deployment{id: d.DeploymentID, team: d.TeamID, crit: d.Criticality,
-			windows: append([]int(nil), d.Windows...), winMask: mask,
-			pkgs: map[pkgKey]Version{}, open: map[string]*exposure{}}
+			windows: windows, winMask: mask, pkgs: map[pkgKey]Version{}, open: map[string]*exposure{},
+			settings: []setting{{0, d.Criticality, windows, mask}}}
 		order = append(order, d.DeploymentID)
 	}
 	sort.Strings(order)
@@ -194,9 +274,36 @@ func parsePackage(eco, name, version string) (pkgKey, Version, *Err) {
 	return pkgKey{eco, name}, v, nil
 }
 
-// AddRelease publishes a release. A release of the same version, however written, is
-// already_released.
-func (w *World) AddRelease(eco, pkg, version string, day int) (Release, *Err) {
+func parseRequires(k pkgKey, requires []Requirement) ([]req, *Err) {
+	if len(requires) > MaxRequires {
+		return nil, invalid("requires holds at most 10 requirements")
+	}
+	out := make([]req, 0, len(requires))
+	seen := map[string]bool{}
+	for _, r := range requires {
+		if !ValidPackage(r.Package) {
+			return nil, invalid("bad required package name")
+		}
+		if r.Package == k.name {
+			return nil, invalid("a release cannot require its own package")
+		}
+		if seen[r.Package] {
+			return nil, invalid("a package is required twice")
+		}
+		seen[r.Package] = true
+		rng, ok := ParseRange(k.eco, r.Range.Introduced, r.Range.Fixed)
+		if !ok {
+			return nil, invalid("bad requirement range")
+		}
+		out = append(out, req{key: pkgKey{k.eco, r.Package}, rng: rng,
+			wire: RangeWire{Introduced: copyStr(r.Range.Introduced), Fixed: copyStr(r.Range.Fixed)}})
+	}
+	return out, nil
+}
+
+// AddRelease publishes a release with what it requires. A release of the same version,
+// however written, is already_released.
+func (w *World) AddRelease(eco, pkg, version string, day int, requires []Requirement) (Release, *Err) {
 	k, v, err := parsePackage(eco, pkg, version)
 	if err != nil {
 		return Release{}, err
@@ -204,20 +311,30 @@ func (w *World) AddRelease(eco, pkg, version string, day int) (Release, *Err) {
 	if day < 0 {
 		return Release{}, invalid("bad day")
 	}
+	reqs, err := parseRequires(k, requires)
+	if err != nil {
+		return Release{}, err
+	}
 	if p := w.pkgs[k]; p != nil && p.find(v) != nil {
 		return Release{}, &Err{CodeAlreadyReleased, eco + " " + pkg + " " + version + " is already released"}
 	}
-	r := w.addRelease(k, v, day)
+	r := w.addRelease(k, v, day, reqs)
 	return r.public(), nil
 }
 
 func (r *release) public() Release {
-	return Release{Ecosystem: r.key.eco, Package: r.key.name, Version: r.v.text, Day: r.day}
+	out := Release{Ecosystem: r.key.eco, Package: r.key.name, Version: r.v.text, Day: r.day,
+		Requires: make([]Requirement, 0, len(r.reqs))}
+	for _, q := range r.reqs {
+		out.Requires = append(out.Requires, Requirement{Package: q.key.name,
+			Range: RangeWire{Introduced: copyStr(q.wire.Introduced), Fixed: copyStr(q.wire.Fixed)}})
+	}
+	return out
 }
 
-func (w *World) addRelease(k pkgKey, v Version, day int) *release {
+func (w *World) addRelease(k pkgKey, v Version, day int, reqs []req) *release {
 	p := w.pkg(k)
-	r := &release{key: k, v: v, day: day}
+	r := &release{key: k, v: v, day: day, reqs: reqs}
 	i := p.newerFrom(v)
 	p.rels = append(p.rels, nil)
 	copy(p.rels[i+1:], p.rels[i:])
@@ -236,10 +353,7 @@ func (w *World) AddYank(eco, pkg, version string, day int) (Yank, *Err) {
 	if day < 0 {
 		return Yank{}, invalid("bad day")
 	}
-	var r *release
-	if p := w.pkgs[k]; p != nil {
-		r = p.find(v)
-	}
+	r := w.releaseOf(k, v)
 	if r == nil {
 		return Yank{}, &Err{CodeUnknownRelease, eco + " " + pkg + " " + version + " is not released"}
 	}
@@ -321,10 +435,16 @@ func (w *World) AddAdvisory(a Advisory) (Advisory, *Err) {
 	for _, id := range w.depOrder {
 		d := w.deps[id]
 		if v, runs := d.pkgs[adv.key]; runs && adv.covers(v) {
-			d.open[adv.id] = &exposure{adv: adv, version: v, opened: adv.pub, fixBy: FixBy(adv.pub, adv.sev)}
+			d.openExposure(adv, v, adv.pub)
 		}
 	}
 	return adv.public(), nil
+}
+
+func (d *deployment) openExposure(adv *advisory, v Version, day int) {
+	e := &exposure{adv: adv, version: v, opened: day, fixBy: FixBy(day, adv.sev), closed: -1}
+	d.open[adv.id] = e
+	d.hist = append(d.hist, e)
 }
 
 func (w *World) insertAdvisory(adv *advisory) {
@@ -418,18 +538,19 @@ func (w *World) ApplyScan(depID string, day int, pkgs []PkgVer) (Deployment, *Er
 	}
 	for _, pv := range pkgs {
 		k := pkgKey{pv.Ecosystem, pv.Package}
-		if p := w.pkgs[k]; p == nil || p.find(running[k]) == nil {
+		if w.releaseOf(k, running[k]) == nil {
 			return Deployment{}, &Err{CodeUnknownRelease, pv.Ecosystem + " " + pv.Package + " " + pv.Version + " is not released"}
 		}
 	}
 	w.scan(d, day, running)
-	return d.public(), nil
+	return w.deploymentOut(d, d.settingAt(day), d.scanAt(day)), nil
 }
 
 func (w *World) scan(d *deployment, day int, running map[pkgKey]Version) {
 	d.pkgs = running
 	sd := day
 	d.lastScan = &sd
+	d.scans = append(d.scans, scanRec{day, running})
 	holding := map[string]*advisory{}
 	for k, v := range running {
 		if p := w.pkgs[k]; p != nil {
@@ -440,17 +561,19 @@ func (w *World) scan(d *deployment, day int, running map[pkgKey]Version) {
 			}
 		}
 	}
-	for id := range d.open {
+	for _, id := range sortedKeys(d.open) {
 		if holding[id] == nil {
+			d.open[id].closed = day
 			delete(d.open, id)
 		}
 	}
-	for id, adv := range holding {
+	for _, id := range sortedKeys(holding) {
+		adv := holding[id]
 		v := running[adv.key]
 		if e := d.open[id]; e != nil {
 			e.version = v
 		} else {
-			d.open[id] = &exposure{adv: adv, version: v, opened: day, fixBy: FixBy(day, adv.sev)}
+			d.openExposure(adv, v, day)
 		}
 	}
 }
@@ -484,16 +607,27 @@ func (w *World) ApplyChange(depID string, day int, crit *int, windows []int) (De
 	if windows != nil {
 		d.windows, d.winMask = append([]int(nil), windows...), mask
 	}
-	return d.public(), nil
+	d.settings = append(d.settings, setting{day, d.crit, d.windows, d.winMask})
+	return w.deploymentOut(d, d.settingAt(day), d.scanAt(day)), nil
 }
 
-// GetDeployment returns a deployment's record.
-func (w *World) GetDeployment(id string) (Deployment, *Err) {
+// GetDeployment returns a deployment's record now, or as it stood at the end of day *asOf.
+func (w *World) GetDeployment(id string, now int, asOf *int) (Deployment, *Err) {
 	d := w.deps[id]
 	if d == nil {
 		return Deployment{}, notFound("no deployment " + id)
 	}
-	return d.public(), nil
+	if asOf == nil {
+		var last *scanRec
+		if len(d.scans) > 0 {
+			last = &d.scans[len(d.scans)-1]
+		}
+		return w.deploymentOut(d, setting{crit: d.crit, windows: d.windows}, last), nil
+	}
+	if err := w.CheckAsOf(now, *asOf); err != nil {
+		return Deployment{}, err
+	}
+	return w.deploymentOut(d, d.settingAt(*asOf), d.scanAt(*asOf)), nil
 }
 
 func sortedPkgKeys(m map[pkgKey]Version) []pkgKey {
@@ -505,15 +639,15 @@ func sortedPkgKeys(m map[pkgKey]Version) []pkgKey {
 	return keys
 }
 
-func (d *deployment) public() Deployment {
-	out := Deployment{DeploymentID: d.id, TeamID: d.team, Criticality: d.crit,
-		Windows: append([]int{}, d.windows...), Packages: make([]PkgVer, 0, len(d.pkgs))}
-	for _, k := range sortedPkgKeys(d.pkgs) {
-		out.Packages = append(out.Packages, PkgVer{Ecosystem: k.eco, Package: k.name, Version: d.pkgs[k].text})
-	}
-	if d.lastScan != nil {
-		s := *d.lastScan
-		out.LastScanDay = &s
+func (w *World) deploymentOut(d *deployment, s setting, sc *scanRec) Deployment {
+	out := Deployment{DeploymentID: d.id, TeamID: d.team, Criticality: s.crit,
+		Windows: append([]int{}, s.windows...), Packages: []PkgVer{}}
+	if sc != nil {
+		for _, k := range sortedPkgKeys(sc.pkgs) {
+			out.Packages = append(out.Packages, PkgVer{Ecosystem: k.eco, Package: k.name, Version: sc.pkgs[k].text})
+		}
+		day := sc.day
+		out.LastScanDay = &day
 	}
 	return out
 }
@@ -527,23 +661,103 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func (d *deployment) exposureOut(id string, now int) Exposure {
-	e := d.open[id]
-	return Exposure{DeploymentID: d.id, AdvisoryID: id, Ecosystem: e.adv.key.eco, Package: e.adv.key.name,
-		Version: e.version.text, OpenedDay: e.opened, FixBy: e.fixBy, Exploited: e.adv.exploited != nil,
-		Overdue: now > e.fixBy}
+// tops returns, for each package of running, the names of the top-level packages that reach
+// it by requirements between running packages (stage 3, Top-level packages).
+func (w *World) tops(running map[pkgKey]Version) map[pkgKey][]string {
+	edges := make(map[pkgKey][]pkgKey, len(running))
+	required := map[pkgKey]bool{}
+	for k, v := range running {
+		if r := w.releaseOf(k, v); r != nil {
+			for _, q := range r.reqs {
+				if _, runs := running[q.key]; runs {
+					edges[k] = append(edges[k], q.key)
+					required[q.key] = true
+				}
+			}
+		}
+	}
+	via := make(map[pkgKey]map[string]bool, len(running))
+	for _, top := range sortedPkgKeys(running) {
+		if required[top] {
+			continue
+		}
+		seen := map[pkgKey]bool{}
+		stack := []pkgKey{top}
+		for len(stack) > 0 {
+			k := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			if via[k] == nil {
+				via[k] = map[string]bool{}
+			}
+			via[k][top.name] = true
+			stack = append(stack, edges[k]...)
+		}
+	}
+	out := make(map[pkgKey][]string, len(running))
+	for k := range running {
+		names := make([]string, 0, len(via[k]))
+		for n := range via[k] {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		out[k] = names
+	}
+	return out
+}
+
+func exposureOut(d *deployment, e *exposure, pkgs map[pkgKey]Version, via map[pkgKey][]string, day int) Exposure {
+	k := e.adv.key
+	return Exposure{DeploymentID: d.id, AdvisoryID: e.adv.id, Ecosystem: k.eco, Package: k.name,
+		Version: pkgs[k].text, Via: append([]string{}, via[k]...), OpenedDay: e.opened, FixBy: e.fixBy,
+		Exploited: e.adv.exploitedBy(day), Overdue: day > e.fixBy}
+}
+
+// openAt lists a deployment's exposures open at the end of day (all open ones when day is
+// now), sorted by advisory id, with what it ran then.
+func (d *deployment) openAt(day int, now bool) ([]*exposure, map[pkgKey]Version) {
+	var out []*exposure
+	if now {
+		for _, e := range d.open {
+			out = append(out, e)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].adv.id < out[j].adv.id })
+		return out, d.pkgs
+	}
+	for _, e := range d.hist {
+		if e.openAt(day) {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].adv.id < out[j].adv.id })
+	pkgs := map[pkgKey]Version{}
+	if sc := d.scanAt(day); sc != nil {
+		pkgs = sc.pkgs
+	}
+	return out, pkgs
 }
 
 // Exposures lists open exposures for ops: see ExposuresFor.
-func (w *World) Exposures(now int, depFilter, eco string, after *[2]string, limit int) ([]Exposure, bool) {
-	return w.ExposuresFor(now, "", depFilter, eco, after, limit)
+func (w *World) Exposures(now int, asOf *int, depFilter, eco string, after *[2]string, limit int) ([]Exposure, bool, *Err) {
+	return w.ExposuresFor(now, asOf, "", depFilter, eco, after, limit)
 }
 
-// ExposuresFor lists open exposures in deployment_id then advisory_id order: only of team's
-// deployments unless team is "", only of depFilter unless it is "", only of packages in eco
-// unless it is "", strictly after `after` when set, at most limit rows; hasMore tells
-// whether rows remain. Existence and visibility of depFilter are the caller's to check.
-func (w *World) ExposuresFor(now int, team, depFilter, eco string, after *[2]string, limit int) ([]Exposure, bool) {
+// ExposuresFor lists the exposures open now, or at the end of day *asOf, in deployment_id
+// then advisory_id order: only of team's deployments unless team is "", only of depFilter
+// unless it is "", only of packages in eco unless it is "", strictly after `after` when set,
+// at most limit rows; hasMore tells whether rows remain. Existence and visibility of
+// depFilter are the caller's to check.
+func (w *World) ExposuresFor(now int, asOf *int, team, depFilter, eco string, after *[2]string, limit int) ([]Exposure, bool, *Err) {
+	day := now
+	if asOf != nil {
+		if err := w.CheckAsOf(now, *asOf); err != nil {
+			return nil, false, err
+		}
+		day = *asOf
+	}
 	out := []Exposure{}
 	for _, depID := range w.depOrder {
 		if depFilter != "" && depID != depFilter {
@@ -556,38 +770,56 @@ func (w *World) ExposuresFor(now int, team, depFilter, eco string, after *[2]str
 		if team != "" && d.team != team {
 			continue
 		}
-		for _, advID := range sortedKeys(d.open) {
-			if after != nil && depID == after[0] && advID <= after[1] {
+		list, pkgs := d.openAt(day, asOf == nil)
+		var via map[pkgKey][]string
+		for _, e := range list {
+			if after != nil && depID == after[0] && e.adv.id <= after[1] {
 				continue
 			}
-			if eco != "" && d.open[advID].adv.key.eco != eco {
+			if eco != "" && e.adv.key.eco != eco {
 				continue
 			}
 			if len(out) == limit {
-				return out, true
+				return out, true, nil
 			}
-			out = append(out, d.exposureOut(advID, now))
+			if via == nil {
+				via = w.tops(pkgs)
+			}
+			out = append(out, exposureOut(d, e, pkgs, via, day))
 		}
 	}
-	return out, false
+	return out, false, nil
 }
 
-// Summary returns the fleet as of day now (spec §11).
-func (w *World) Summary(now int) Summary {
-	s := Summary{Day: now}
-	for _, d := range w.deps {
-		for _, e := range d.open {
+// Summary returns the fleet now, or as it stood at the end of day *asOf (spec §11).
+func (w *World) Summary(now int, asOf *int) (Summary, *Err) {
+	day := now
+	if asOf != nil {
+		if err := w.CheckAsOf(now, *asOf); err != nil {
+			return Summary{}, err
+		}
+		day = *asOf
+	}
+	s := Summary{Day: day}
+	for _, id := range w.depOrder {
+		d := w.deps[id]
+		crit := d.crit
+		if asOf != nil {
+			crit = d.settingAt(day).crit
+		}
+		list, _ := d.openAt(day, asOf == nil)
+		for _, e := range list {
 			s.OpenExposures++
-			if now > e.fixBy {
+			if day > e.fixBy {
 				s.Overdue++
 			}
-			if e.adv.exploited != nil {
+			if e.adv.exploitedBy(day) {
 				s.ExploitedOpen++
 			}
-			s.Risk += Weight(d.crit, e.adv.sev, e.adv.exploited, now, e.fixBy)
+			s.Risk += Weight(crit, e.adv.sev, e.adv.exploited, day, e.fixBy)
 		}
 	}
-	return s
+	return s, nil
 }
 
 // GetPlan returns the plan recorded for day, if any.

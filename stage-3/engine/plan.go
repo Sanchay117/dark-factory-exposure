@@ -24,114 +24,72 @@ func (w *World) Plan(day, slots int) (Plan, *Err) {
 	return copyPlan(p), nil
 }
 
-// SlotsTaken counts the slots upgrades take (stage 2, Plans): a plain upgrade takes its
-// own; the upgrades of one package of another ecosystem to the same version share one.
-// Upgrades with versions that do not parse count one each.
-func SlotsTaken(ups []Upgrade) int {
-	n := 0
-	groups := map[pkgKey][]Version{}
-	for _, u := range ups {
-		v, ok := ParseVersion(u.Ecosystem, u.Version)
-		if u.Ecosystem == Plain || !ok {
-			n++
-			continue
-		}
-		k := pkgKey{u.Ecosystem, u.Package}
-		seen := false
-		for _, o := range groups[k] {
-			if Same(o, v) {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			groups[k] = append(groups[k], v)
-			n++
-		}
-	}
-	return n
-}
-
 // PlanOptions tunes the optimizer; DefaultOptions is what Plan uses.
 type PlanOptions struct {
 	GapMult      int  // waits for the next open day counted in the cost of deferring an upgrade
 	ExtraHorizon int  // days added to that wait
 	ExploitMean  int  // expected days from publication to exploitation, for likelihood
-	NoSharing    bool // plan as if no upgrades shared a slot (for comparison only)
+	NoBundles    bool // never plan sets of upgrades that mend requirements (comparison only)
 }
+
+// Bounds on the search for sets of upgrades that mend requirements, per package.
+const (
+	searchPool    = 30000 // sets tried by all searches of one plan phase
+	rule4Search   = 3000  // sets tried per exposure while filling rule 4
+	bundleTargets = 4     // blocked targets tried
+	bundleBudget  = 100   // sets tried per target
+	bundleChoices = 8     // smallest sets compared per target
+)
 
 // DefaultOptions are the optimizer settings Plan uses, the best on the bench.
 var DefaultOptions = PlanOptions{GapMult: 1, ExtraHorizon: 7, ExploitMean: 10}
 
-// BaselinePlan is the starting policy of stage 2 (§14 with ecosystems, shared slots,
-// freezes and yanks), for comparison. It records nothing.
+// BaselinePlan is the starting policy of stage 3, for comparison. It records nothing.
 func (w *World) BaselinePlan(day, slots int) Plan {
-	type row struct {
-		weight int64
-		dep    *deployment
-		e      *exposure
-	}
-	var rows []row
-	for _, depID := range w.depOrder {
-		d := w.deps[depID]
-		if !d.available(day) {
-			continue
+	st := newPlanState(w, day, slots)
+	var rows []planRow
+	for _, r := range w.openRows(day) {
+		if len(st.closers(st.dep(r.d), r.e)) > 0 {
+			rows = append(rows, r)
 		}
-		for _, e := range d.open {
-			p := w.pkgs[e.adv.key]
-			for i := p.newerFrom(e.version); i < len(p.rels); i++ {
-				if !p.rels[i].yanked && !e.adv.covers(p.rels[i].v) {
-					rows = append(rows, row{Weight(d.crit, e.adv.sev, e.adv.exploited, day, e.fixBy), d, e})
+	}
+	for {
+		added := false
+		for _, r := range rows {
+			c := st.dep(r.d)
+			k := r.e.adv.key
+			if c.moves[k] != nil {
+				continue
+			}
+			for _, rel := range st.closers(c, r.e) {
+				extra := []move{{k, rel}}
+				if st.taken+st.cost(extra) <= slots && c.valid(extra) {
+					st.add(c, extra)
+					added = true
 					break
 				}
 			}
 		}
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		a, b := rows[i], rows[j]
-		if a.weight != b.weight {
-			return a.weight > b.weight
-		}
-		if a.dep.id != b.dep.id {
-			return a.dep.id < b.dep.id
-		}
-		return a.e.adv.id < b.e.adv.id
-	})
-	plan := Plan{Day: day, Slots: slots, Upgrades: []Upgrade{}}
-	done := map[string]map[pkgKey]bool{}
-	shared := map[*release]bool{} // non-plain releases already in the plan
-	taken := 0
-	for _, r := range rows {
-		k := r.e.adv.key
-		if done[r.dep.id][k] {
+		if added {
 			continue
 		}
-		p := w.pkgs[k]
-		for i := p.newerFrom(r.e.version); i < len(p.rels); i++ {
-			rel := p.rels[i]
-			if rel.yanked || r.e.adv.covers(rel.v) {
+		for _, r := range rows {
+			c := st.dep(r.d)
+			k := r.e.adv.key
+			if c.moves[k] != nil {
 				continue
 			}
-			cost := 1
-			if k.eco != Plain && shared[rel] {
-				cost = 0
+			if set := st.closingSet(c, k, st.closers(c, r.e), true, rule4Search); set != nil {
+				st.add(c, set)
+				added = true
+				break
 			}
-			if taken+cost > slots {
-				continue
-			}
-			taken += cost
-			if k.eco != Plain {
-				shared[rel] = true
-			}
-			if done[r.dep.id] == nil {
-				done[r.dep.id] = map[pkgKey]bool{}
-			}
-			done[r.dep.id][k] = true
-			plan.Upgrades = append(plan.Upgrades, Upgrade{r.dep.id, k.eco, k.name, rel.v.text})
+		}
+		if !added {
 			break
 		}
 	}
-	return plan
+	return Plan{Day: day, Slots: slots, Upgrades: st.upgrades()}
 }
 
 // survival[k] is 1e6 x P(an exploitation, when it comes, comes more than k days after
@@ -168,7 +126,7 @@ func (sc *scorer) surv(k int) int64 {
 // exploited later with its likelihood, conditioned on not having been so far.
 func (sc *scorer) expected(a *advisory, crit, fixBy, t int) int64 {
 	var mult int64 // x1000
-	if a.exploited != nil && *a.exploited <= sc.day {
+	if a.exploitedBy(sc.day) {
 		mult = 10000
 	} else {
 		sd, st := sc.surv(sc.day-a.pub), sc.surv(t-a.pub)
@@ -240,109 +198,155 @@ func (c *cover) freshCosts(sc *scorer, crit, h int) []int64 {
 }
 
 // pair is one (deployment, package) a plan may upgrade, with the expected weight each
-// allowed target removes.
+// target removes.
 type pair struct {
-	dep      *deployment
-	key      pkgKey
-	from     int     // first release index newer than what runs
-	gain     []int64 // per release index from `from`; math.MinInt64 for yanked releases
-	closes   bool    // some allowed target closes an open exposure (rule 4)
-	best     int     // release index of the largest gain, newest on ties
-	assigned int     // release index planned, or -1
+	c      *depCtx
+	key    pkgKey
+	p      *pkgState
+	from   int     // first release index newer than what runs
+	gain   []int64 // per release index from `from`; math.MinInt64 for yanked releases
+	closes bool    // some unyanked target closes an open exposure
+	nOpen  int
 }
 
-func (p *pair) bestGain() int64 { return p.gain[p.best-p.from] }
-
-// item is a heap entry: a group (non-plain package, release) or a single plain pair.
-type item struct {
-	value int64
-	key   pkgKey
-	rel   int   // release index
-	pr    *pair // plain pairs only
-	depID string
+func (pr *pair) gainOf(r *release) int64 {
+	for i := pr.from; i < len(pr.p.rels); i++ {
+		if pr.p.rels[i] == r {
+			return pr.gain[i-pr.from]
+		}
+	}
+	return math.MinInt64
 }
 
-type itemHeap []item
+// candidate is a set of upgrades offered to every deployment it suits: one release of one
+// package (a group), or a set that mends requirements (a bundle).
+type candidate struct {
+	sig     string
+	moves   []move    // the same releases for every member
+	members []*depCtx // deployments it may upgrade
+	gains   []int64   // per member, the expected weight removed
+	value   int64     // what the members still gain, at the last look
+	cost    int
+}
 
-func (h itemHeap) Len() int { return len(h) }
-func (h itemHeap) Less(i, j int) bool {
+type candHeap []*candidate
+
+func (h candHeap) Len() int { return len(h) }
+func (h candHeap) Less(i, j int) bool {
 	a, b := h[i], h[j]
-	if a.value != b.value {
-		return a.value > b.value
+	pa, pb := priority(a.value, a.cost), priority(b.value, b.cost)
+	if pa != pb {
+		return pa > pb
 	}
-	if a.key != b.key {
-		return a.key.less(b.key)
-	}
-	if a.rel != b.rel {
-		return a.rel > b.rel
-	}
-	return a.depID < b.depID
+	return a.sig < b.sig
 }
-func (h itemHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *itemHeap) Push(x any)   { *h = append(*h, x.(item)) }
-func (h *itemHeap) Pop() any {
+func (h candHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *candHeap) Push(x any)   { *h = append(*h, x.(*candidate)) }
+func (h *candHeap) Pop() any {
 	old := *h
 	x := old[len(old)-1]
 	*h = old[:len(old)-1]
 	return x
 }
 
+func priority(value int64, cost int) int64 {
+	if cost < 1 {
+		cost = 1
+	}
+	return value / int64(cost)
+}
+
+// look works out what a candidate is still worth: the members that may still take it, what
+// they gain, and the slots it would take.
+func (st *planState) look(cd *candidate) ([]int, int64, int) {
+	var who []int
+	var value int64
+	plainSlots := 0
+	for i, c := range cd.members {
+		if cd.gains[i] <= 0 {
+			continue
+		}
+		free := true
+		for _, m := range cd.moves {
+			if c.moves[m.key] != nil {
+				free = false
+				break
+			}
+		}
+		if !free || !c.valid(cd.moves) {
+			continue
+		}
+		who = append(who, i)
+		value += cd.gains[i]
+	}
+	shared := 0
+	for _, m := range cd.moves {
+		if m.key.eco == Plain {
+			plainSlots++
+		} else if !st.shared[m.rel] {
+			shared++
+		}
+	}
+	return who, value, shared + plainSlots*len(who)
+}
+
 // Propose computes the plan for day without recording it.
 //
-// Every package of a deployment that is in its windows and not frozen on day can take one
-// upgrade to a released, unyanked, newer version. Each such (deployment, package, target)
-// is worth the expected weight it removes: the exposures the target closes, less those it
-// would open, over the days until the deployment can next be upgraded plus ExtraHorizon
-// (what deferring costs). Expected weight counts criticality, severity, the x5 once overdue,
-// and the x10 of exploitation, certain once flagged and otherwise expected from likelihood.
+// Each upgrade of a package of a deployment open on day is worth the expected weight it
+// removes: the exposures its target closes, less those it would open, over the days until
+// the deployment can next be upgraded plus ExtraHorizon. Expected weight counts criticality,
+// severity, the x5 once overdue, and the x10 of exploitation, certain once flagged and
+// otherwise expected from likelihood.
 //
-// Slots then go greedily to the best value per slot: a plain upgrade takes a slot alone;
-// a slot for a release of another ecosystem moves every deployment that gains from it. When
-// nothing left gains and slots remain, every pair rule 4 still requires is added at its
-// best target, sharing a slot already taken where it can. All arithmetic is on integers
-// and ties break on names, so the plan is deterministic.
+// Candidates are single upgrades that rule 3 allows on their own, offered as one group per
+// release to every deployment they suit (a non-plain release shares one slot), and, where a
+// fix needs requirements mended, the smallest set of upgrades that mends them, offered to
+// every deployment needing the same set. Slots go greedily to the most weight removed per
+// slot, rechecking rule 3 against each deployment's upgrades so far. When nothing left
+// gains and slots remain, sets that close open exposures are added until rule 4 holds.
+// All arithmetic is on integers and ties break on names, so the plan is deterministic.
 func (w *World) Propose(day, slots int, opt PlanOptions) Plan {
-	plan := Plan{Day: day, Slots: slots, Upgrades: []Upgrade{}}
+	st := newPlanState(w, day, slots)
 	if slots == 0 {
-		return plan
+		return Plan{Day: day, Slots: slots, Upgrades: []Upgrade{}}
 	}
 	sc := &scorer{day: day, s: survival(opt.ExploitMean)}
 	covs := map[pkgKey]*cover{}
-	byKey := map[pkgKey][]*pair{}
-	var pairs []*pair
-	var pc []int64
+	pairs := map[*depCtx]map[pkgKey]*pair{}
+	var order []*pair
+	var pcs []int64
 	var open []bool
 	for _, depID := range w.depOrder {
 		d := w.deps[depID]
 		if !d.available(day) {
 			continue
 		}
+		c := st.dep(d)
 		h := max(1, opt.GapMult*nextOpen(d, day)+opt.ExtraHorizon)
-		for _, k := range sortedPkgKeys(d.pkgs) {
+		pairs[c] = map[pkgKey]*pair{}
+		for _, k := range c.keys {
 			p := w.pkgs[k]
 			from := p.newerFrom(d.pkgs[k])
 			if from >= len(p.rels) {
 				continue
 			}
-			c := covs[k]
-			if c == nil {
-				c = newCover(p)
-				covs[k] = c
+			cv := covs[k]
+			if cv == nil {
+				cv = newCover(p)
+				covs[k] = cv
 			}
-			pc = append(pc[:0], c.freshCosts(sc, d.crit, h)...)
+			pcs = append(pcs[:0], cv.freshCosts(sc, d.crit, h)...)
 			open = append(open[:0], make([]bool, len(p.advs))...)
 			var held int64
-			nOpen := 0
+			pr := &pair{c: c, key: k, p: p, from: from, gain: make([]int64, len(p.rels)-from)}
 			for j, a := range p.advs {
 				if e := d.open[a.id]; e != nil {
-					pc[j] = sc.cost(a, d.crit, e.fixBy, h)
+					pcs[j] = sc.cost(a, d.crit, e.fixBy, h)
 					open[j] = true
-					held += pc[j]
-					nOpen++
+					held += pcs[j]
+					pr.nOpen++
 				}
 			}
-			pr := &pair{dep: d, key: k, from: from, gain: make([]int64, len(p.rels)-from), best: -1, assigned: -1}
-			bestGain := int64(math.MinInt64)
 			for i := from; i < len(p.rels); i++ {
 				if p.rels[i].yanked {
 					pr.gain[i-from] = math.MinInt64
@@ -350,161 +354,127 @@ func (w *World) Propose(day, slots int, opt PlanOptions) Plan {
 				}
 				var stays int64
 				kept := 0
-				for _, j := range c.hits[i] {
-					stays += pc[j]
+				for _, j := range cv.hits[i] {
+					stays += pcs[j]
 					if open[j] {
 						kept++
 					}
 				}
-				if kept < nOpen {
+				if kept < pr.nOpen {
 					pr.closes = true
 				}
-				g := held - stays
-				pr.gain[i-from] = g
-				if g >= bestGain { // ties go to the newer release
-					bestGain, pr.best = g, i
-				}
+				pr.gain[i-from] = held - stays
 			}
-			if pr.best < 0 {
-				continue // every newer release is yanked
-			}
-			pairs = append(pairs, pr)
-			byKey[k] = append(byKey[k], pr)
+			pairs[c][k] = pr
+			order = append(order, pr)
 		}
 	}
 
-	taken := 0
-	chosen := map[pkgKey]map[int]bool{} // non-plain releases holding a slot
-	assign := func(pr *pair, rel int) {
-		pr.assigned = rel
-		if pr.key.eco != Plain {
-			if chosen[pr.key] == nil {
-				chosen[pr.key] = map[int]bool{}
-			}
-			if !chosen[pr.key][rel] {
-				chosen[pr.key][rel] = true
-				taken++
-			}
-		} else {
-			taken++
+	cands := map[string]*candidate{}
+	offer := func(moves []move, c *depCtx, gain int64) {
+		if gain <= 0 {
+			return
 		}
+		sig := setKey(moves)
+		cd := cands[sig]
+		if cd == nil {
+			cd = &candidate{sig: sig, moves: moves}
+			cands[sig] = cd
+		}
+		cd.members = append(cd.members, c)
+		cd.gains = append(cd.gains, gain)
 	}
-	groupValue := func(k pkgKey, rel int) int64 {
-		var v int64
-		for _, pr := range byKey[k] {
-			if pr.assigned < 0 && rel >= pr.from {
-				if g := pr.gain[rel-pr.from]; g > 0 {
-					v += g
+	setGain := func(c *depCtx, set []move) int64 {
+		var gain int64
+		for _, m := range set {
+			if mp := pairs[c][m.key]; mp != nil {
+				if g := mp.gainOf(m.rel); g != math.MinInt64 {
+					gain += g
 				}
 			}
 		}
-		return v
+		return gain
+	}
+	for _, pr := range order {
+		bestValid := int64(math.MinInt64)
+		type target struct {
+			rel  *release
+			gain int64
+		}
+		var blocked []target
+		for i := pr.from; i < len(pr.p.rels); i++ {
+			g := pr.gain[i-pr.from]
+			if g == math.MinInt64 {
+				continue
+			}
+			r := pr.p.rels[i]
+			single := []move{{pr.key, r}}
+			if pr.c.valid(single) {
+				offer(single, pr.c, g)
+				if g > bestValid {
+					bestValid = g
+				}
+			} else if g > 0 {
+				blocked = append(blocked, target{r, g})
+			}
+		}
+		if opt.NoBundles || !pr.closes {
+			continue
+		}
+		// fixes that need requirements mended: offer, for the best few, the smallest set of
+		// upgrades that mends them, the one that removes the most weight
+		sort.SliceStable(blocked, func(i, j int) bool { return blocked[i].gain > blocked[j].gain })
+		for n, t := range blocked {
+			if n == bundleTargets || t.gain <= bestValid {
+				break
+			}
+			var best []move
+			bestGain := int64(math.MinInt64)
+			for _, set := range st.minimalSets(pr.c, pr.key, t.rel, bundleBudget, bundleChoices) {
+				if g := setGain(pr.c, set); g > bestGain {
+					best, bestGain = set, g
+				}
+			}
+			if best != nil {
+				offer(best, pr.c, bestGain)
+			}
+		}
 	}
 
-	h := &itemHeap{}
-	for _, pr := range pairs {
-		if pr.key.eco == Plain || opt.NoSharing {
-			if pr.closes && pr.bestGain() > 0 {
-				*h = append(*h, item{value: pr.bestGain(), key: pr.key, rel: pr.best, pr: pr, depID: pr.dep.id})
-			}
-		}
-	}
-	if !opt.NoSharing {
-		for _, k := range sortedGroupKeys(byKey) {
-			rels := w.pkgs[k].rels
-			for i := range rels {
-				if v := groupValue(k, i); v > 0 {
-					*h = append(*h, item{value: v, key: k, rel: i})
-				}
-			}
+	h := &candHeap{}
+	for _, sig := range sortedKeys(cands) {
+		cd := cands[sig]
+		_, cd.value, cd.cost = st.look(cd)
+		if cd.value > 0 {
+			*h = append(*h, cd)
 		}
 	}
 	heap.Init(h)
-	for h.Len() > 0 && taken < slots {
-		it := heap.Pop(h).(item)
-		if it.pr != nil {
-			if it.pr.assigned < 0 {
-				assign(it.pr, it.rel)
-			}
+	for h.Len() > 0 && st.taken < slots {
+		cd := heap.Pop(h).(*candidate)
+		who, value, cost := st.look(cd)
+		if value <= 0 {
 			continue
 		}
-		v := groupValue(it.key, it.rel)
-		if v <= 0 {
+		if priority(value, cost) < priority(cd.value, cd.cost) {
+			cd.value, cd.cost = value, cost
+			heap.Push(h, cd)
 			continue
 		}
-		if v < it.value {
-			it.value = v
-			heap.Push(h, it)
-			continue
-		}
-		for _, pr := range byKey[it.key] {
-			if pr.assigned < 0 && it.rel >= pr.from && pr.gain[it.rel-pr.from] > 0 {
-				assign(pr, it.rel)
-			}
-		}
-	}
-
-	// Rule 4: while slots remain, every pair that could close an open exposure gets an
-	// upgrade, at its best target, sharing a slot already taken when that is as good.
-	if taken < slots {
-		var rest []*pair
-		for _, pr := range pairs {
-			if pr.assigned < 0 && pr.closes {
-				rest = append(rest, pr)
-			}
-		}
-		sort.SliceStable(rest, func(i, j int) bool {
-			a, b := rest[i], rest[j]
-			if a.bestGain() != b.bestGain() {
-				return a.bestGain() > b.bestGain()
-			}
-			if a.dep.id != b.dep.id {
-				return a.dep.id < b.dep.id
-			}
-			return a.key.less(b.key)
-		})
-		for _, pr := range rest {
-			if taken >= slots {
+		for _, i := range who {
+			c := cd.members[i]
+			if st.taken+st.cost(cd.moves) > slots {
 				break
 			}
-			target := pr.best
-			for rel := range chosen[pr.key] {
-				if rel >= pr.from && pr.gain[rel-pr.from] != math.MinInt64 &&
-					(pr.gain[rel-pr.from] > pr.gain[target-pr.from] ||
-						pr.gain[rel-pr.from] == pr.gain[target-pr.from] && rel > target) {
-					target = rel
-				}
+			if c.valid(cd.moves) {
+				st.add(c, cd.moves)
 			}
-			assign(pr, target)
 		}
 	}
 
-	var ups []*pair
-	for _, pr := range pairs {
-		if pr.assigned >= 0 {
-			ups = append(ups, pr)
-		}
+	if st.taken < slots {
+		st.left = searchPool
+		st.fillRule4(w.openRows(day))
 	}
-	sort.Slice(ups, func(i, j int) bool {
-		if ups[i].dep.id != ups[j].dep.id {
-			return ups[i].dep.id < ups[j].dep.id
-		}
-		return ups[i].key.less(ups[j].key)
-	})
-	for _, pr := range ups {
-		plan.Upgrades = append(plan.Upgrades, Upgrade{pr.dep.id, pr.key.eco, pr.key.name,
-			w.pkgs[pr.key].rels[pr.assigned].v.text})
-	}
-	return plan
-}
-
-func sortedGroupKeys(m map[pkgKey][]*pair) []pkgKey {
-	keys := make([]pkgKey, 0, len(m))
-	for k := range m {
-		if k.eco != Plain {
-			keys = append(keys, k)
-		}
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].less(keys[j]) })
-	return keys
+	return Plan{Day: day, Slots: slots, Upgrades: st.upgrades()}
 }

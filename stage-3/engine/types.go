@@ -7,10 +7,17 @@ type PkgVer struct {
 	Version   string
 }
 
-// Release is one published release, its version as released.
+// Requirement is one requirement of a release: a package of the same ecosystem and a range.
+type Requirement struct {
+	Package string
+	Range   RangeWire
+}
+
+// Release is one published release, its version as released; Requires is never nil.
 type Release struct {
 	Ecosystem, Package, Version string
 	Day                         int
+	Requires                    []Requirement
 }
 
 // Yank is a yank of a release; Version names the release as it was released.
@@ -55,6 +62,7 @@ type DeploymentInit struct {
 // Exposure is one open exposure (spec §9).
 type Exposure struct {
 	DeploymentID, AdvisoryID, Ecosystem, Package, Version string
+	Via                                                   []string // never nil
 	OpenedDay, FixBy                                      int
 	Exploited, Overdue                                    bool
 }
@@ -101,6 +109,7 @@ func notFound(msg string) *Err { return &Err{CodeNotFound, msg} }
 const (
 	MaxSlots       = 1000
 	MaxRanges      = 10
+	MaxRequires    = 10
 	MaxSeverity    = 100
 	MaxLikelihood  = 1000
 	MinCriticality = 1

@@ -39,7 +39,7 @@ func fleet(t *testing.T) *World {
 	}
 	for _, r := range [][2]string{{Heron, "1.9"}, {Heron, "2.0"}, {Heron, "2.1"}, {Crane, "1.0-1"},
 		{Crane, "2.0-1"}, {Plain, "1.0.0"}, {Plain, "1.1.0"}} {
-		if _, err := w.AddRelease(r[0], "libz", r[1], 0); err != nil {
+		if _, err := w.AddRelease(r[0], "libz", r[1], 0, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -66,7 +66,7 @@ func rng(i, f string) [2]*string {
 }
 
 func all(w *World, now int, eco string) []Exposure {
-	l, _ := w.Exposures(now, "", eco, nil, 1<<30)
+	l, _, _ := w.Exposures(now, nil, "", eco, nil, 1<<30)
 	return l
 }
 
@@ -81,18 +81,18 @@ func snapshot(w *World) []byte {
 func TestSameVersionReleases(t *testing.T) {
 	w := fleet(t)
 	for _, c := range [][2]string{{Heron, "2.0.0"}, {Heron, "0!2"}, {Crane, "0:1.00-1"}, {Plain, "1.0.0"}} {
-		if _, err := w.AddRelease(c[0], "libz", c[1], 1); err == nil || err.Code != CodeAlreadyReleased {
+		if _, err := w.AddRelease(c[0], "libz", c[1], 1, nil); err == nil || err.Code != CodeAlreadyReleased {
 			t.Errorf("%s %s: %v", c[0], c[1], err)
 		}
 	}
 	// the same name in another ecosystem is another package
-	if _, err := w.AddRelease(Wren, "libz", "1.0.0", 1); err != nil {
+	if _, err := w.AddRelease(Wren, "libz", "1.0.0", 1, nil); err != nil {
 		t.Errorf("wren libz: %v", err)
 	}
 	before := snapshot(w)
 	for _, c := range [][3]string{{"npm", "libz", "1.0.0"}, {"", "libz", "1.0.0"}, {Heron, "libz", "2.0.rc1"},
 		{Crane, "Libz", "1.0"}, {Wren, "libz", "1.0"}, {Heron, "libz", strings.Repeat("1.", 32) + "0"}} {
-		if _, err := w.AddRelease(c[0], c[1], c[2], 1); err == nil || err.Code != CodeValidation {
+		if _, err := w.AddRelease(c[0], c[1], c[2], 1, nil); err == nil || err.Code != CodeValidation {
 			t.Errorf("AddRelease(%v) = %v", c, err)
 		}
 	}
@@ -139,8 +139,8 @@ func TestScansExposuresAndIdentity(t *testing.T) {
 	w.AddAdvisory(adv("C", Crane, 50, 2, rng("", "2.0-1")))
 	w.AddAdvisory(adv("W", Wren, 50, 2, rng("", ""))) // d2 runs no wren libz
 	l := all(w, 2, "")
-	if len(l) != 2 || l[0] != (Exposure{"d2", "C", Crane, "libz", "0:1.0-1", 2, 92, false, false}) ||
-		l[1] != (Exposure{"d2", "H", Heron, "libz", "1.9.0", 2, 9, false, false}) {
+	if len(l) != 2 || !reflect.DeepEqual(l[0], Exposure{"d2", "C", Crane, "libz", "0:1.0-1", []string{"libz"}, 2, 92, false, false}) ||
+		!reflect.DeepEqual(l[1], Exposure{"d2", "H", Heron, "libz", "1.9.0", []string{"libz"}, 2, 9, false, false}) {
 		t.Fatalf("exposures %+v", l)
 	}
 	if l = all(w, 2, Heron); len(l) != 1 || l[0].AdvisoryID != "H" {
@@ -288,10 +288,10 @@ func TestBaselineSharesAndWalksOn(t *testing.T) {
 	w := New()
 	w.Reset([]DeploymentInit{{"a", "t", 5, []int{0}}, {"b", "t", 1, []int{0}}, {"c", "t", 1, []int{0}}})
 	for _, v := range []string{"1.0", "1.1", "1.2"} {
-		w.AddRelease(Heron, "h", v, 0)
+		w.AddRelease(Heron, "h", v, 0, nil)
 	}
-	w.AddRelease(Plain, "p", "1.0.0", 0)
-	w.AddRelease(Plain, "p", "2.0.0", 0)
+	w.AddRelease(Plain, "p", "1.0.0", 0, nil)
+	w.AddRelease(Plain, "p", "2.0.0", 0, nil)
 	w.ApplyScan("a", 0, []PkgVer{{Plain, "p", "1.0.0"}})
 	w.ApplyScan("b", 0, []PkgVer{{Heron, "h", "1.0"}})
 	w.ApplyScan("c", 0, []PkgVer{{Heron, "h", "1.0"}})
@@ -340,24 +340,36 @@ func checkRules(t *testing.T, w *World, p Plan, slots int) {
 		}
 		done[u.DeploymentID+"|"+u.Ecosystem+"|"+u.Package] = true
 	}
+	// rule 3 with requirements, and rule 4 by a far larger depth-first search than plans use
+	st := newPlanState(w, p.Day, slots)
+	st.left = 1 << 40
+	for _, u := range p.Upgrades {
+		d := w.deps[u.DeploymentID]
+		k := pkgKey{u.Ecosystem, u.Package}
+		v, _ := ParseVersion(u.Ecosystem, u.Version)
+		st.dep(d).moves[k] = w.pkgs[k].find(v)
+	}
+	for _, c := range st.ctx {
+		if !c.valid(nil) {
+			t.Fatalf("rule 3: %s breaks a requirement", c.d.id)
+		}
+	}
+	st.taken = taken
 	if taken == slots {
 		return
 	}
-	for _, d := range w.deps {
+	for _, id := range w.depOrder {
+		d := w.deps[id]
 		if !d.available(p.Day) {
 			continue
 		}
 		for _, e := range d.open {
-			k := e.adv.key
-			if done[d.id+"|"+k.eco+"|"+k.name] {
+			c := st.dep(d)
+			if c.moves[e.adv.key] != nil {
 				continue
 			}
-			pk := w.pkgs[k]
-			for i := pk.newerFrom(e.version); i < len(pk.rels); i++ {
-				if !pk.rels[i].yanked && !e.adv.covers(pk.rels[i].v) {
-					t.Fatalf("rule 4: %d of %d slots while %s %v -> %s closes %s", taken, slots, d.id, k,
-						pk.rels[i].v.text, e.adv.id)
-				}
+			if set := st.closingSet(c, e.adv.key, st.closers(c, e), false, 200000); set != nil {
+				t.Fatalf("rule 4: %d of %d slots while %s %v would close %s", taken, slots, d.id, set, e.adv.id)
 			}
 		}
 	}
@@ -410,7 +422,7 @@ func randomWorld(seed int64, deps, pkgs, advs, perDep, versions int) *World {
 	for p := 0; p < pkgs; p++ {
 		e, n := name(p)
 		for v := 0; v < versions; v++ {
-			w.AddRelease(e, n, spell(e, v, false), 0)
+			w.AddRelease(e, n, spell(e, v, false), 0, nil)
 		}
 	}
 	for i := 0; i < deps; i++ {
@@ -487,7 +499,7 @@ func TestSnapshotRoundTripAndDeterminism(t *testing.T) {
 			t.Fatalf("day %d plans differ", day)
 		}
 	}
-	if !reflect.DeepEqual(all(a, 10, ""), all(c, 10, "")) || a.Summary(10) != c.Summary(10) {
+	if !reflect.DeepEqual(all(a, 10, ""), all(c, 10, "")) || sum(a, 10) != sum(c, 10) {
 		t.Fatal("imported world differs")
 	}
 	d := New()
@@ -514,10 +526,10 @@ func TestImportLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := all(w, 10, "")
-	if len(l) != 1 || l[0] != (Exposure{"d1", "A1", Plain, "libz", "1.0.0", 4, 34, true, false}) {
+	if len(l) != 1 || !reflect.DeepEqual(l[0], Exposure{"d1", "A1", Plain, "libz", "1.0.0", []string{"libz"}, 4, 34, true, false}) {
 		t.Fatalf("exposures %+v", l)
 	}
-	d, _ := w.GetDeployment("d1")
+	d, _ := w.GetDeployment("d1", 100, nil)
 	if d.Packages[0] != (PkgVer{Plain, "libz", "1.0.0"}) {
 		t.Errorf("packages %+v", d.Packages)
 	}
@@ -528,11 +540,11 @@ func TestImportLegacy(t *testing.T) {
 		t.Error("legacy plan forgotten")
 	}
 	// the quarter continues: plain libz is the package the stage-1 service knew
-	if _, err := w.AddRelease(Plain, "libz", "1.2.0", 11); err == nil || err.Code != CodeAlreadyReleased {
+	if _, err := w.AddRelease(Plain, "libz", "1.2.0", 11, nil); err == nil || err.Code != CodeAlreadyReleased {
 		t.Errorf("release after import: %v", err)
 	}
-	if b := snapshot(w); !bytes.Contains(b, []byte(`"format":"exposure-engine/2"`)) {
-		t.Error("export after a legacy import is not format 2")
+	if b := snapshot(w); !bytes.Contains(b, []byte(`"format":"exposure-engine/3"`)) {
+		t.Error("export after a legacy import is not format 3")
 	}
 	// a legacy document with stage-2 fields, or missing a list, is refused
 	for _, bad := range []string{
@@ -588,7 +600,7 @@ func TestPagingAndTeams(t *testing.T) {
 		inits = append(inits, DeploymentInit{id, fmt.Sprintf("t%d", i%2), 1, []int{0}})
 	}
 	w.Reset(inits)
-	w.AddRelease(Wren, "p", "1.0.0", 0)
+	w.AddRelease(Wren, "p", "1.0.0", 0, nil)
 	for _, id := range ids {
 		w.ApplyScan(id, 0, []PkgVer{{Wren, "p", "1.0.0"}})
 	}
@@ -599,7 +611,7 @@ func TestPagingAndTeams(t *testing.T) {
 	var paged []string
 	var after *[2]string
 	for {
-		page, more := w.Exposures(0, "", Wren, after, 5)
+		page, more, _ := w.Exposures(0, nil, "", Wren, after, 5)
 		for _, e := range page {
 			paged = append(paged, e.DeploymentID+"/"+e.AdvisoryID)
 		}
@@ -612,18 +624,21 @@ func TestPagingAndTeams(t *testing.T) {
 	if !reflect.DeepEqual(paged, want) {
 		t.Errorf("paged %v", paged)
 	}
-	if page, more := w.Exposures(0, "", "", nil, 12); len(page) != 12 || more {
+	if page, more, _ := w.Exposures(0, nil, "", "", nil, 12); len(page) != 12 || more {
 		t.Error("exact page")
 	}
-	if page, _ := w.ExposuresFor(0, "t0", "", "", nil, 100); len(page) != 6 || page[0].DeploymentID != "D1" {
+	if page, _, _ := w.ExposuresFor(0, nil, "t0", "", "", nil, 100); len(page) != 6 || page[0].DeploymentID != "D1" {
 		t.Errorf("team %v", page)
 	}
-	if page, _ := w.Exposures(0, "", Heron, nil, 100); len(page) != 0 {
+	if page, _, _ := w.Exposures(0, nil, "", Heron, nil, 100); len(page) != 0 {
 		t.Error("heron filter")
 	}
 }
 
-// TestPlanLatencyAtMaxScale: the spec maxima with everything open, 1000 slots, and the
+// TestPlanLatencyAtMaxScale: the spec maxima with everything open, 1000 slots, every release
+// requiring up to 10 others in narrow ranges (far denser than any simulated quarter, where
+// an exhaustive rule-4 search does not finish; plans bound their searches, so only rule 3
+// and latency are held here), and the
 // advisories piled onto packages every deployment runs.
 func TestPlanLatencyAtMaxScale(t *testing.T) {
 	if testing.Short() {
@@ -639,7 +654,17 @@ func TestPlanLatencyAtMaxScale(t *testing.T) {
 	for p := 0; p < 100; p++ {
 		e, n := name(p)
 		for v := 0; v < 30; v++ {
-			w.AddRelease(e, n, spell(e, v, false), 0)
+			// each release requires up to 10 lower packages of its ecosystem near its own
+			// release number, so most fixes need requirements mended
+			var reqs []Requirement
+			for q := p - 4; q >= 0 && len(reqs) < 10; q -= 4 {
+				_, qn := name(q)
+				lo, hi := max(0, v-2), min(29, v+2)
+				reqs = append(reqs, Requirement{qn, RangeWire{sp(spell(e, lo, false)), sp(spell(e, hi, false))}})
+			}
+			if _, err := w.AddRelease(e, n, spell(e, v, false), 0, reqs); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	for i := 0; i < 300; i++ {
@@ -665,13 +690,13 @@ func TestPlanLatencyAtMaxScale(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkRules(t, w, p, 1000)
+		checkRule3(t, w, p, 1000)
 		start = time.Now()
 		b := w.BaselinePlan(day, 1000)
 		if bl := time.Since(start); bl > el {
 			el = bl
 		}
-		checkRules(t, w, b, 1000)
+		checkRule3(t, w, b, 1000)
 		if el > worst {
 			worst = el
 		}
@@ -687,5 +712,38 @@ func BenchmarkPlanMaxScale(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		w.Propose(i%7, 1000, DefaultOptions)
+	}
+}
+
+func sum(w *World, now int) Summary {
+	s, err := w.Summary(now, nil)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+// checkRule3 holds a plan to rule 3 alone: as checkRules without rule 4.
+func checkRule3(t *testing.T, w *World, p Plan, slots int) {
+	t.Helper()
+	if SlotsTaken(p.Upgrades) > slots {
+		t.Fatalf("over %d slots", slots)
+	}
+	st := newPlanState(w, p.Day, slots)
+	for _, u := range p.Upgrades {
+		d := w.deps[u.DeploymentID]
+		k := pkgKey{u.Ecosystem, u.Package}
+		v, _ := ParseVersion(u.Ecosystem, u.Version)
+		r := w.pkgs[k].find(v)
+		c := st.dep(d)
+		if r == nil || r.yanked || !d.available(p.Day) || c.moves[k] != nil || Compare(v, d.pkgs[k]) <= 0 {
+			t.Fatalf("%+v breaks rule 3", u)
+		}
+		c.moves[k] = r
+	}
+	for _, c := range st.ctx {
+		if !c.valid(nil) {
+			t.Fatalf("rule 3: %s breaks a requirement", c.d.id)
+		}
 	}
 }
