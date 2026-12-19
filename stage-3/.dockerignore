@@ -1,0 +1,8 @@
+.git
+.gitignore
+Dockerfile
+RUN.md
+engine/cmd
+**/*_test.go
+*.log
+data/
