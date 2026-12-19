@@ -702,7 +702,7 @@ func TestPlanLatencyAtMaxScale(t *testing.T) {
 		}
 	}
 	t.Logf("worst Plan or BaselinePlan at max scale: %v", worst)
-	if worst > 250*time.Millisecond {
+	if !raceEnabled && worst > 250*time.Millisecond { // the race detector slows code several fold
 		t.Errorf("planning took %v", worst)
 	}
 }
