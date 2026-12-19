@@ -4,28 +4,53 @@ import (
 	"sort"
 )
 
+// pkgKey is a package in its ecosystem.
+type pkgKey struct{ eco, name string }
+
+func (k pkgKey) less(o pkgKey) bool {
+	if k.eco != o.eco {
+		return k.eco < o.eco
+	}
+	return k.name < o.name
+}
+
 type deployment struct {
 	id, team string
 	crit     int
 	windows  []int // as given
 	winMask  uint8
-	pkgs     map[string]Version // what the latest scan reported
+	pkgs     map[pkgKey]Version // what the latest scan reported, as written
 	lastScan *int
 	open     map[string]*exposure // advisory id -> open exposure
+	freezes  [][2]int             // [from, until]
+}
+
+func (d *deployment) frozen(day int) bool {
+	for _, f := range d.freezes {
+		if f[0] <= day && day <= f[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// available reports whether a plan for day may upgrade the deployment (rule 3, Freezes).
+func (d *deployment) available(day int) bool {
+	return inWindow(d.winMask, day) && !d.frozen(day)
 }
 
 type exposure struct {
 	adv     *advisory
-	pkg     string
-	version Version
+	version Version // as the latest scan wrote it
 	opened  int
 	fixBy   int
 }
 
 type advisory struct {
-	id, pkg   string
+	id        string
+	key       pkgKey
 	ranges    []Range
-	wire      []RangeWire
+	wire      []RangeWire // as published
 	sev, lik  int
 	pub       int
 	exploited *int
@@ -40,19 +65,44 @@ func (a *advisory) covers(v Version) bool {
 	return false
 }
 
+type release struct {
+	key     pkgKey
+	v       Version // as released
+	day     int
+	yanked  bool
+	yankDay int
+}
+
 type pkgState struct {
-	versions []Version // released, oldest first
-	advs     []*advisory
+	key  pkgKey
+	rels []*release // released versions, oldest first
+	advs []*advisory
+}
+
+// find returns the release that is the same version as v, if any.
+func (p *pkgState) find(v Version) *release {
+	i := sort.Search(len(p.rels), func(i int) bool { return Compare(p.rels[i].v, v) >= 0 })
+	if i < len(p.rels) && Compare(p.rels[i].v, v) == 0 {
+		return p.rels[i]
+	}
+	return nil
+}
+
+// newerFrom is the index of the first release newer than v.
+func (p *pkgState) newerFrom(v Version) int {
+	return sort.Search(len(p.rels), func(i int) bool { return Compare(p.rels[i].v, v) > 0 })
 }
 
 // World is the whole domain state. It is not safe for concurrent use; callers serialise.
 type World struct {
 	deps     map[string]*deployment
 	depOrder []string // sorted ids
-	pkgs     map[string]*pkgState
-	releases []Release // publication order
+	pkgs     map[pkgKey]*pkgState
+	releases []*release // publication order
+	yanks    []*release // yank order
 	advs     map[string]*advisory
 	advOrder []string // publication order
+	freezes  []Freeze // in order given
 	plans    map[int]Plan
 	planDays []int // order planned
 }
@@ -67,31 +117,22 @@ func New() *World {
 func (w *World) clear() {
 	w.deps = map[string]*deployment{}
 	w.depOrder = nil
-	w.pkgs = map[string]*pkgState{}
-	w.releases = nil
+	w.pkgs = map[pkgKey]*pkgState{}
+	w.releases, w.yanks = nil, nil
 	w.advs = map[string]*advisory{}
 	w.advOrder = nil
+	w.freezes = nil
 	w.plans = map[int]Plan{}
 	w.planDays = nil
 }
 
-func (w *World) pkg(name string) *pkgState {
-	p := w.pkgs[name]
+func (w *World) pkg(k pkgKey) *pkgState {
+	p := w.pkgs[k]
 	if p == nil {
-		p = &pkgState{}
-		w.pkgs[name] = p
+		p = &pkgState{key: k}
+		w.pkgs[k] = p
 	}
 	return p
-}
-
-func (p *pkgState) released(v Version) bool {
-	i := sort.Search(len(p.versions), func(i int) bool { return Compare(p.versions[i], v) >= 0 })
-	return i < len(p.versions) && p.versions[i] == v
-}
-
-// newerFrom is the index of the first released version newer than v.
-func (p *pkgState) newerFrom(v Version) int {
-	return sort.Search(len(p.versions), func(i int) bool { return Compare(p.versions[i], v) > 0 })
 }
 
 func validWindows(ws []int) (uint8, bool) {
@@ -130,7 +171,7 @@ func (w *World) Reset(deps []DeploymentInit) *Err {
 		}
 		built[d.DeploymentID] = &deployment{id: d.DeploymentID, team: d.TeamID, crit: d.Criticality,
 			windows: append([]int(nil), d.Windows...), winMask: mask,
-			pkgs: map[string]Version{}, open: map[string]*exposure{}}
+			pkgs: map[pkgKey]Version{}, open: map[string]*exposure{}}
 		order = append(order, d.DeploymentID)
 	}
 	sort.Strings(order)
@@ -139,37 +180,102 @@ func (w *World) Reset(deps []DeploymentInit) *Err {
 	return nil
 }
 
-// AddRelease publishes a release.
-func (w *World) AddRelease(pkg, version string, day int) (Release, *Err) {
-	if !ValidPackage(pkg) {
-		return Release{}, invalid("bad package name")
+func parsePackage(eco, name, version string) (pkgKey, Version, *Err) {
+	if !ValidEcosystem(eco) {
+		return pkgKey{}, Version{}, invalid("bad ecosystem")
 	}
-	v, ok := ParseVersion(version)
+	if !ValidPackage(name) {
+		return pkgKey{}, Version{}, invalid("bad package name")
+	}
+	v, ok := ParseVersion(eco, version)
 	if !ok {
-		return Release{}, invalid("bad version")
+		return pkgKey{}, Version{}, invalid("not a " + eco + " version")
+	}
+	return pkgKey{eco, name}, v, nil
+}
+
+// AddRelease publishes a release. A release of the same version, however written, is
+// already_released.
+func (w *World) AddRelease(eco, pkg, version string, day int) (Release, *Err) {
+	k, v, err := parsePackage(eco, pkg, version)
+	if err != nil {
+		return Release{}, err
 	}
 	if day < 0 {
 		return Release{}, invalid("bad day")
 	}
-	if p := w.pkgs[pkg]; p != nil && p.released(v) {
-		return Release{}, &Err{CodeAlreadyReleased, pkg + " " + version + " is already released"}
+	if p := w.pkgs[k]; p != nil && p.find(v) != nil {
+		return Release{}, &Err{CodeAlreadyReleased, eco + " " + pkg + " " + version + " is already released"}
 	}
-	w.addRelease(pkg, v, day)
-	return w.releases[len(w.releases)-1], nil
+	r := w.addRelease(k, v, day)
+	return r.public(), nil
 }
 
-func (w *World) addRelease(pkg string, v Version, day int) {
-	p := w.pkg(pkg)
+func (r *release) public() Release {
+	return Release{Ecosystem: r.key.eco, Package: r.key.name, Version: r.v.text, Day: r.day}
+}
+
+func (w *World) addRelease(k pkgKey, v Version, day int) *release {
+	p := w.pkg(k)
+	r := &release{key: k, v: v, day: day}
 	i := p.newerFrom(v)
-	p.versions = append(p.versions, Version{})
-	copy(p.versions[i+1:], p.versions[i:])
-	p.versions[i] = v
-	w.releases = append(w.releases, Release{Package: pkg, Version: v.String(), Day: day})
+	p.rels = append(p.rels, nil)
+	copy(p.rels[i+1:], p.rels[i:])
+	p.rels[i] = r
+	w.releases = append(w.releases, r)
+	return r
+}
+
+// AddYank yanks the release that is the same version as version. The answer names the
+// release as it was released.
+func (w *World) AddYank(eco, pkg, version string, day int) (Yank, *Err) {
+	k, v, err := parsePackage(eco, pkg, version)
+	if err != nil {
+		return Yank{}, err
+	}
+	if day < 0 {
+		return Yank{}, invalid("bad day")
+	}
+	var r *release
+	if p := w.pkgs[k]; p != nil {
+		r = p.find(v)
+	}
+	if r == nil {
+		return Yank{}, &Err{CodeUnknownRelease, eco + " " + pkg + " " + version + " is not released"}
+	}
+	if r.yanked {
+		return Yank{}, &Err{CodeAlreadyYanked, eco + " " + pkg + " " + r.v.text + " is already yanked"}
+	}
+	r.yanked, r.yankDay = true, day
+	w.yanks = append(w.yanks, r)
+	return r.yank(), nil
+}
+
+func (r *release) yank() Yank {
+	return Yank{Ecosystem: r.key.eco, Package: r.key.name, Version: r.v.text, Day: r.yankDay}
+}
+
+// AddFreeze freezes a deployment on days from to until.
+func (w *World) AddFreeze(depID string, from, until, day int) (Freeze, *Err) {
+	if day < 0 || from < day || until < from {
+		return Freeze{}, invalid("a freeze needs day <= from <= until")
+	}
+	d := w.deps[depID]
+	if d == nil {
+		return Freeze{}, notFound("no deployment " + depID)
+	}
+	f := Freeze{DeploymentID: depID, From: from, Until: until, Day: day}
+	d.freezes = append(d.freezes, [2]int{from, until})
+	w.freezes = append(w.freezes, f)
+	return f, nil
 }
 
 func parseAdvisory(a Advisory) (*advisory, *Err) {
 	if !ValidID(a.AdvisoryID) {
 		return nil, invalid("bad advisory_id")
+	}
+	if !ValidEcosystem(a.Ecosystem) {
+		return nil, invalid("bad ecosystem")
 	}
 	if !ValidPackage(a.Package) {
 		return nil, invalid("bad package name")
@@ -186,25 +292,17 @@ func parseAdvisory(a Advisory) (*advisory, *Err) {
 	if a.PublishedDay < 0 {
 		return nil, invalid("bad day")
 	}
-	out := &advisory{id: a.AdvisoryID, pkg: a.Package, sev: a.Severity, lik: a.Likelihood,
-		pub: a.PublishedDay}
+	out := &advisory{id: a.AdvisoryID, key: pkgKey{a.Ecosystem, a.Package}, sev: a.Severity,
+		lik: a.Likelihood, pub: a.PublishedDay}
 	for _, rw := range a.Ranges {
-		r, ok := ParseRange(rw.Introduced, rw.Fixed)
+		r, ok := ParseRange(a.Ecosystem, rw.Introduced, rw.Fixed)
 		if !ok {
 			return nil, invalid("bad range")
 		}
 		out.ranges = append(out.ranges, r)
-		out.wire = append(out.wire, RangeWire{Introduced: strPtr(r.Introduced), Fixed: strPtr(r.Fixed)})
+		out.wire = append(out.wire, RangeWire{Introduced: copyStr(rw.Introduced), Fixed: copyStr(rw.Fixed)})
 	}
 	return out, nil
-}
-
-func strPtr(v *Version) *string {
-	if v == nil {
-		return nil
-	}
-	s := v.String()
-	return &s
 }
 
 // AddAdvisory publishes an advisory and opens the exposures it causes on its published day.
@@ -222,9 +320,8 @@ func (w *World) AddAdvisory(a Advisory) (Advisory, *Err) {
 	w.insertAdvisory(adv)
 	for _, id := range w.depOrder {
 		d := w.deps[id]
-		if v, runs := d.pkgs[adv.pkg]; runs && adv.covers(v) {
-			d.open[adv.id] = &exposure{adv: adv, pkg: adv.pkg, version: v, opened: adv.pub,
-				fixBy: FixBy(adv.pub, adv.sev)}
+		if v, runs := d.pkgs[adv.key]; runs && adv.covers(v) {
+			d.open[adv.id] = &exposure{adv: adv, version: v, opened: adv.pub, fixBy: FixBy(adv.pub, adv.sev)}
 		}
 	}
 	return adv.public(), nil
@@ -233,13 +330,13 @@ func (w *World) AddAdvisory(a Advisory) (Advisory, *Err) {
 func (w *World) insertAdvisory(adv *advisory) {
 	w.advs[adv.id] = adv
 	w.advOrder = append(w.advOrder, adv.id)
-	p := w.pkg(adv.pkg)
+	p := w.pkg(adv.key)
 	p.advs = append(p.advs, adv)
 }
 
 func (a *advisory) public() Advisory {
-	out := Advisory{AdvisoryID: a.id, Package: a.pkg, Severity: a.sev, Likelihood: a.lik,
-		PublishedDay: a.pub, Ranges: make([]RangeWire, len(a.wire))}
+	out := Advisory{AdvisoryID: a.id, Ecosystem: a.key.eco, Package: a.key.name, Severity: a.sev,
+		Likelihood: a.lik, PublishedDay: a.pub, Ranges: make([]RangeWire, len(a.wire))}
 	for i, r := range a.wire {
 		out.Ranges[i] = RangeWire{Introduced: copyStr(r.Introduced), Fixed: copyStr(r.Fixed)}
 	}
@@ -308,37 +405,34 @@ func (w *World) ApplyScan(depID string, day int, pkgs []PkgVer) (Deployment, *Er
 	if day < 0 {
 		return Deployment{}, invalid("bad day")
 	}
-	running := make(map[string]Version, len(pkgs))
+	running := make(map[pkgKey]Version, len(pkgs))
 	for _, pv := range pkgs {
-		if !ValidPackage(pv.Package) {
-			return Deployment{}, invalid("bad package name")
+		k, v, err := parsePackage(pv.Ecosystem, pv.Package, pv.Version)
+		if err != nil {
+			return Deployment{}, err
 		}
-		v, ok := ParseVersion(pv.Version)
-		if !ok {
-			return Deployment{}, invalid("bad version")
+		if _, dup := running[k]; dup {
+			return Deployment{}, invalid(pv.Ecosystem + " " + pv.Package + " listed twice")
 		}
-		if _, dup := running[pv.Package]; dup {
-			return Deployment{}, invalid("package " + pv.Package + " listed twice")
-		}
-		running[pv.Package] = v
+		running[k] = v
 	}
 	for _, pv := range pkgs {
-		p := w.pkgs[pv.Package]
-		if p == nil || !p.released(running[pv.Package]) {
-			return Deployment{}, &Err{CodeUnknownRelease, pv.Package + " " + pv.Version + " is not released"}
+		k := pkgKey{pv.Ecosystem, pv.Package}
+		if p := w.pkgs[k]; p == nil || p.find(running[k]) == nil {
+			return Deployment{}, &Err{CodeUnknownRelease, pv.Ecosystem + " " + pv.Package + " " + pv.Version + " is not released"}
 		}
 	}
 	w.scan(d, day, running)
 	return d.public(), nil
 }
 
-func (w *World) scan(d *deployment, day int, running map[string]Version) {
+func (w *World) scan(d *deployment, day int, running map[pkgKey]Version) {
 	d.pkgs = running
 	sd := day
 	d.lastScan = &sd
 	holding := map[string]*advisory{}
-	for name, v := range running {
-		if p := w.pkgs[name]; p != nil {
+	for k, v := range running {
+		if p := w.pkgs[k]; p != nil {
 			for _, adv := range p.advs {
 				if adv.covers(v) {
 					holding[adv.id] = adv
@@ -352,12 +446,11 @@ func (w *World) scan(d *deployment, day int, running map[string]Version) {
 		}
 	}
 	for id, adv := range holding {
-		v := running[adv.pkg]
+		v := running[adv.key]
 		if e := d.open[id]; e != nil {
 			e.version = v
 		} else {
-			d.open[id] = &exposure{adv: adv, pkg: adv.pkg, version: v, opened: day,
-				fixBy: FixBy(day, adv.sev)}
+			d.open[id] = &exposure{adv: adv, version: v, opened: day, fixBy: FixBy(day, adv.sev)}
 		}
 	}
 }
@@ -403,11 +496,20 @@ func (w *World) GetDeployment(id string) (Deployment, *Err) {
 	return d.public(), nil
 }
 
+func sortedPkgKeys(m map[pkgKey]Version) []pkgKey {
+	keys := make([]pkgKey, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].less(keys[j]) })
+	return keys
+}
+
 func (d *deployment) public() Deployment {
 	out := Deployment{DeploymentID: d.id, TeamID: d.team, Criticality: d.crit,
 		Windows: append([]int{}, d.windows...), Packages: make([]PkgVer, 0, len(d.pkgs))}
-	for _, name := range sortedKeys(d.pkgs) {
-		out.Packages = append(out.Packages, PkgVer{Package: name, Version: d.pkgs[name].String()})
+	for _, k := range sortedPkgKeys(d.pkgs) {
+		out.Packages = append(out.Packages, PkgVer{Ecosystem: k.eco, Package: k.name, Version: d.pkgs[k].text})
 	}
 	if d.lastScan != nil {
 		s := *d.lastScan
@@ -427,20 +529,21 @@ func sortedKeys[V any](m map[string]V) []string {
 
 func (d *deployment) exposureOut(id string, now int) Exposure {
 	e := d.open[id]
-	return Exposure{DeploymentID: d.id, AdvisoryID: id, Package: e.pkg, Version: e.version.String(),
-		OpenedDay: e.opened, FixBy: e.fixBy, Exploited: e.adv.exploited != nil, Overdue: now > e.fixBy}
+	return Exposure{DeploymentID: d.id, AdvisoryID: id, Ecosystem: e.adv.key.eco, Package: e.adv.key.name,
+		Version: e.version.text, OpenedDay: e.opened, FixBy: e.fixBy, Exploited: e.adv.exploited != nil,
+		Overdue: now > e.fixBy}
 }
 
 // Exposures lists open exposures for ops: see ExposuresFor.
-func (w *World) Exposures(now int, depFilter string, after *[2]string, limit int) ([]Exposure, bool) {
-	return w.ExposuresFor(now, "", depFilter, after, limit)
+func (w *World) Exposures(now int, depFilter, eco string, after *[2]string, limit int) ([]Exposure, bool) {
+	return w.ExposuresFor(now, "", depFilter, eco, after, limit)
 }
 
-// ExposuresFor lists open exposures in deployment_id then advisory_id order, only of team's
-// deployments unless team is "", only of depFilter unless it is "", strictly after `after`
-// when set, at most limit rows; hasMore tells whether rows remain. Existence and visibility
-// of depFilter are the caller's to check (404).
-func (w *World) ExposuresFor(now int, team, depFilter string, after *[2]string, limit int) ([]Exposure, bool) {
+// ExposuresFor lists open exposures in deployment_id then advisory_id order: only of team's
+// deployments unless team is "", only of depFilter unless it is "", only of packages in eco
+// unless it is "", strictly after `after` when set, at most limit rows; hasMore tells
+// whether rows remain. Existence and visibility of depFilter are the caller's to check.
+func (w *World) ExposuresFor(now int, team, depFilter, eco string, after *[2]string, limit int) ([]Exposure, bool) {
 	out := []Exposure{}
 	for _, depID := range w.depOrder {
 		if depFilter != "" && depID != depFilter {
@@ -455,6 +558,9 @@ func (w *World) ExposuresFor(now int, team, depFilter string, after *[2]string, 
 		}
 		for _, advID := range sortedKeys(d.open) {
 			if after != nil && depID == after[0] && advID <= after[1] {
+				continue
+			}
+			if eco != "" && d.open[advID].adv.key.eco != eco {
 				continue
 			}
 			if len(out) == limit {

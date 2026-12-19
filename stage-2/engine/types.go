@@ -1,15 +1,28 @@
 package engine
 
-// PkgVer is a package and the version a deployment runs, as wire strings.
+// PkgVer is a package in its ecosystem and the version a deployment runs, as written.
 type PkgVer struct {
-	Package string
-	Version string
+	Ecosystem string
+	Package   string
+	Version   string
 }
 
-// Release is one published release.
+// Release is one published release, its version as released.
 type Release struct {
-	Package, Version string
-	Day              int
+	Ecosystem, Package, Version string
+	Day                         int
+}
+
+// Yank is a yank of a release; Version names the release as it was released.
+type Yank struct {
+	Ecosystem, Package, Version string
+	Day                         int
+}
+
+// Freeze freezes a deployment on days From to Until.
+type Freeze struct {
+	DeploymentID     string
+	From, Until, Day int
 }
 
 // RangeWire is a range as it travels: nil bounds are JSON null.
@@ -17,7 +30,7 @@ type RangeWire struct{ Introduced, Fixed *string }
 
 // Advisory is a published advisory.
 type Advisory struct {
-	AdvisoryID, Package                string
+	AdvisoryID, Ecosystem, Package     string
 	Ranges                             []RangeWire
 	Severity, Likelihood, PublishedDay int
 	ExploitedDay                       *int
@@ -28,7 +41,7 @@ type Deployment struct {
 	DeploymentID, TeamID string
 	Criticality          int
 	Windows              []int
-	Packages             []PkgVer // package order
+	Packages             []PkgVer // ecosystem, then package order
 	LastScanDay          *int
 }
 
@@ -41,13 +54,13 @@ type DeploymentInit struct {
 
 // Exposure is one open exposure (spec §9).
 type Exposure struct {
-	DeploymentID, AdvisoryID, Package, Version string
-	OpenedDay, FixBy                           int
-	Exploited, Overdue                         bool
+	DeploymentID, AdvisoryID, Ecosystem, Package, Version string
+	OpenedDay, FixBy                                      int
+	Exploited, Overdue                                    bool
 }
 
 // Upgrade is one upgrade of a plan.
-type Upgrade struct{ DeploymentID, Package, Version string }
+type Upgrade struct{ DeploymentID, Ecosystem, Package, Version string }
 
 // Plan is a day's plan; Upgrades is never nil.
 type Plan struct {
@@ -78,6 +91,7 @@ const (
 	CodeAlreadyExploited = "already_exploited"
 	CodeUnknownRelease   = "unknown_release"
 	CodeAlreadyPlanned   = "already_planned"
+	CodeAlreadyYanked    = "already_yanked"
 )
 
 func invalid(msg string) *Err  { return &Err{CodeValidation, msg} }

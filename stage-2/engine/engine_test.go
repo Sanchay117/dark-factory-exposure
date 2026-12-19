@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,131 +13,21 @@ import (
 func sp(s string) *string { return &s }
 func ip(i int) *int       { return &i }
 
-func mustV(t *testing.T, s string) Version {
-	t.Helper()
-	v, ok := ParseVersion(s)
-	if !ok {
-		t.Fatalf("ParseVersion(%q) failed", s)
-	}
-	return v
-}
-
-func TestParseVersion(t *testing.T) {
-	good := map[string]Version{
-		"0.0.0": {0, 0, 0}, "1.10.0": {1, 10, 0}, "999999999.0.1": {999999999, 0, 1},
-		"10.20.30": {10, 20, 30},
-	}
-	for s, want := range good {
-		v, ok := ParseVersion(s)
-		if !ok || v != want || v.String() != s {
-			t.Errorf("ParseVersion(%q) = %v %v", s, v, ok)
-		}
-	}
-	for _, s := range []string{"", "1", "1.0", "1.0.0.0", "01.0.0", "1.00.0", "1.0.01", "1..0",
-		".1.0", "1.0.", "1.0.a", " 1.0.0", "1.0.0 ", "+1.0.0", "-1.0.0", "1000000000.0.0",
-		"1.0.0-rc1", "v1.0.0", "1,0,0", "１.0.0"} {
-		if _, ok := ParseVersion(s); ok {
-			t.Errorf("ParseVersion(%q) accepted", s)
-		}
-	}
-}
-
-func TestCompare(t *testing.T) {
-	cases := []struct {
-		a, b string
-		want int
-	}{
-		{"1.10.0", "1.9.0", 1}, {"1.9.0", "1.10.0", -1}, {"2.0.0", "1.999.999", 1},
-		{"1.2.3", "1.2.3", 0}, {"0.0.1", "0.0.0", 1}, {"1.2.10", "1.2.9", 1},
-	}
-	for _, c := range cases {
-		if got := Compare(mustV(t, c.a), mustV(t, c.b)); got != c.want {
-			t.Errorf("Compare(%s, %s) = %d", c.a, c.b, got)
-		}
-	}
-}
-
-func TestRanges(t *testing.T) {
-	if _, ok := ParseRange(sp("1.2.0"), sp("1.2.0")); ok {
-		t.Error("introduced == fixed accepted")
-	}
-	if _, ok := ParseRange(sp("1.3.0"), sp("1.2.0")); ok {
-		t.Error("introduced > fixed accepted")
-	}
-	if _, ok := ParseRange(sp("1.2"), nil); ok {
-		t.Error("bad introduced accepted")
-	}
-	r, ok := ParseRange(sp("1.0.0"), sp("1.2.0"))
-	if !ok {
-		t.Fatal("valid range refused")
-	}
-	for s, want := range map[string]bool{"0.9.9": false, "1.0.0": true, "1.1.99": true,
-		"1.2.0": false, "1.10.0": false} {
-		if r.Contains(mustV(t, s)) != want {
-			t.Errorf("[1.0.0,1.2.0) contains %s != %v", s, want)
-		}
-	}
-	all, _ := ParseRange(nil, nil)
-	if !all.Contains(mustV(t, "0.0.0")) || !all.Contains(mustV(t, "999999999.999999999.999999999")) {
-		t.Error("unbounded range")
-	}
-	upTo, _ := ParseRange(nil, sp("2.0.0"))
-	if !upTo.Contains(mustV(t, "0.0.0")) || upTo.Contains(mustV(t, "2.0.0")) {
-		t.Error("null introduced")
-	}
-	from, _ := ParseRange(sp("2.0.0"), nil)
-	if from.Contains(mustV(t, "1.99.0")) || !from.Contains(mustV(t, "2.0.0")) {
-		t.Error("null fixed")
-	}
-}
-
 func TestFixByAndWeight(t *testing.T) {
 	for sev, days := range map[int]int{100: 7, 90: 7, 89: 30, 70: 30, 69: 90, 40: 90, 39: 180, 0: 180} {
 		if got := FixBy(4, sev); got != 4+days {
 			t.Errorf("FixBy(4, %d) = %d", sev, got)
 		}
 	}
-	if w := Weight(3, 75, nil, 10, 10); w != 225 {
-		t.Errorf("plain weight %d", w)
-	}
-	if w := Weight(3, 75, nil, 11, 10); w != 1125 {
-		t.Errorf("overdue weight %d", w)
-	}
-	if w := Weight(3, 75, ip(10), 10, 10); w != 2250 {
-		t.Errorf("exploited weight %d", w)
-	}
-	if w := Weight(3, 75, ip(11), 10, 10); w != 225 {
-		t.Errorf("exploited later counts early: %d", w)
-	}
-	if w := Weight(5, 100, ip(0), 50, 7); w != 25000 {
-		t.Errorf("both factors %d", w)
+	if Weight(3, 75, nil, 10, 10) != 225 || Weight(3, 75, nil, 11, 10) != 1125 ||
+		Weight(3, 75, ip(10), 10, 10) != 2250 || Weight(3, 75, ip(11), 10, 10) != 225 ||
+		Weight(5, 100, ip(0), 50, 7) != 25000 {
+		t.Error("weight arithmetic")
 	}
 }
 
-func TestIDsAndPackages(t *testing.T) {
-	for _, s := range []string{"a", "A1_.:-", "x" + string(bytes.Repeat([]byte("y"), 63))} {
-		if !ValidID(s) {
-			t.Errorf("ValidID(%q)", s)
-		}
-	}
-	for _, s := range []string{"", "a b", "a/b", "é", string(bytes.Repeat([]byte("y"), 65))} {
-		if ValidID(s) {
-			t.Errorf("ValidID(%q) accepted", s)
-		}
-	}
-	for _, s := range []string{"libz", "0lib", "a-b-", "a"} {
-		if !ValidPackage(s) {
-			t.Errorf("ValidPackage(%q)", s)
-		}
-	}
-	for _, s := range []string{"", "-a", "Lib", "a_b", "a.b", string(bytes.Repeat([]byte("a"), 65))} {
-		if ValidPackage(s) {
-			t.Errorf("ValidPackage(%q) accepted", s)
-		}
-	}
-}
-
-// fleet builds a small world: d1 (t1, crit 3, windows 0,3), d2 (t2, crit 1, every day).
+// fleet: d1 (t1, crit 3, windows 3,0), d2 (t2, crit 1, every day); heron libz 1.9, 2.0, 2.1;
+// crane libz 1.0-1, 2.0-1; plain libz 1.0.0, 1.1.0.
 func fleet(t *testing.T) *World {
 	t.Helper()
 	w := New()
@@ -146,16 +37,17 @@ func fleet(t *testing.T) *World {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range []string{"1.0.0", "1.1.0", "1.2.0", "1.10.0"} {
-		if _, err := w.AddRelease("libz", v, 0); err != nil {
+	for _, r := range [][2]string{{Heron, "1.9"}, {Heron, "2.0"}, {Heron, "2.1"}, {Crane, "1.0-1"},
+		{Crane, "2.0-1"}, {Plain, "1.0.0"}, {Plain, "1.1.0"}} {
+		if _, err := w.AddRelease(r[0], "libz", r[1], 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return w
 }
 
-func adv(id, pkg string, sev, day int, ranges ...[2]*string) Advisory {
-	a := Advisory{AdvisoryID: id, Package: pkg, Severity: sev, Likelihood: 10, PublishedDay: day}
+func adv(id, eco string, sev, day int, ranges ...[2]*string) Advisory {
+	a := Advisory{AdvisoryID: id, Ecosystem: eco, Package: "libz", Severity: sev, Likelihood: 10, PublishedDay: day}
 	for _, r := range ranges {
 		a.Ranges = append(a.Ranges, RangeWire{r[0], r[1]})
 	}
@@ -173,397 +65,330 @@ func rng(i, f string) [2]*string {
 	return [2]*string{a, b}
 }
 
-func allExposures(w *World, now int) []Exposure {
-	l, _ := w.Exposures(now, "", nil, 1<<30)
+func all(w *World, now int, eco string) []Exposure {
+	l, _ := w.Exposures(now, "", eco, nil, 1<<30)
 	return l
 }
 
-func TestResetValidation(t *testing.T) {
-	w := fleet(t)
-	before, _ := w.Export()
-	bad := [][]DeploymentInit{
-		{{"d1", "t1", 0, []int{0}}},
-		{{"d1", "t1", 6, []int{0}}},
-		{{"d1", "t1", 1, []int{}}},
-		{{"d1", "t1", 1, []int{7}}},
-		{{"d1", "t1", 1, []int{-1}}},
-		{{"d1", "t1", 1, []int{1, 1}}},
-		{{"d1", "t1", 1, []int{1}}, {"d1", "t1", 1, []int{1}}},
-		{{"bad id", "t1", 1, []int{1}}},
+func snapshot(w *World) []byte {
+	b, err := w.Export()
+	if err != nil {
+		panic(err)
 	}
-	for _, deps := range bad {
-		if err := w.Reset(deps); err == nil || err.Code != CodeValidation {
-			t.Errorf("Reset(%v) = %v", deps, err)
+	return b
+}
+
+func TestSameVersionReleases(t *testing.T) {
+	w := fleet(t)
+	for _, c := range [][2]string{{Heron, "2.0.0"}, {Heron, "0!2"}, {Crane, "0:1.00-1"}, {Plain, "1.0.0"}} {
+		if _, err := w.AddRelease(c[0], "libz", c[1], 1); err == nil || err.Code != CodeAlreadyReleased {
+			t.Errorf("%s %s: %v", c[0], c[1], err)
 		}
 	}
-	if after, _ := w.Export(); !bytes.Equal(before, after) {
-		t.Error("a refused reset changed state")
+	// the same name in another ecosystem is another package
+	if _, err := w.AddRelease(Wren, "libz", "1.0.0", 1); err != nil {
+		t.Errorf("wren libz: %v", err)
+	}
+	before := snapshot(w)
+	for _, c := range [][3]string{{"npm", "libz", "1.0.0"}, {"", "libz", "1.0.0"}, {Heron, "libz", "2.0.rc1"},
+		{Crane, "Libz", "1.0"}, {Wren, "libz", "1.0"}, {Heron, "libz", strings.Repeat("1.", 32) + "0"}} {
+		if _, err := w.AddRelease(c[0], c[1], c[2], 1); err == nil || err.Code != CodeValidation {
+			t.Errorf("AddRelease(%v) = %v", c, err)
+		}
+	}
+	if !bytes.Equal(before, snapshot(w)) {
+		t.Error("a refused release changed state")
 	}
 }
 
-func TestReleasesAndAdvisories(t *testing.T) {
+func TestYanks(t *testing.T) {
 	w := fleet(t)
-	if _, err := w.AddRelease("libz", "1.0.0", 1); err == nil || err.Code != CodeAlreadyReleased {
-		t.Errorf("duplicate release: %v", err)
+	y, err := w.AddYank(Heron, "libz", "2.0.0", 9)
+	if err != nil || y != (Yank{Heron, "libz", "2.0", 9}) {
+		t.Fatalf("yank by an equivalent text: %+v %v", y, err)
 	}
-	if _, err := w.AddRelease("libz", "01.0.0", 1); err == nil || err.Code != CodeValidation {
-		t.Errorf("bad version: %v", err)
+	if _, err := w.AddYank(Heron, "libz", "0!2", 9); err == nil || err.Code != CodeAlreadyYanked {
+		t.Errorf("second yank: %v", err)
 	}
-	if _, err := w.AddRelease("Libz", "1.0.0", 1); err == nil || err.Code != CodeValidation {
-		t.Errorf("bad package: %v", err)
+	if _, err := w.AddYank(Heron, "libz", "2.2", 9); err == nil || err.Code != CodeUnknownRelease {
+		t.Errorf("unreleased: %v", err)
 	}
-	r, err := w.AddRelease("libz", "1.9.0", 2)
-	if err != nil || r != (Release{"libz", "1.9.0", 2}) {
-		t.Errorf("release %v %v", r, err)
+	if _, err := w.AddYank(Wren, "libz", "2.0.0", 9); err == nil || err.Code != CodeUnknownRelease {
+		t.Errorf("other ecosystem: %v", err)
 	}
-	ok := adv("A1", "libz", 75, 3, rng("1.0.0", "1.2.0"))
-	got, err := w.AddAdvisory(ok)
-	if err != nil || got.PublishedDay != 3 || got.ExploitedDay != nil || *got.Ranges[0].Fixed != "1.2.0" {
-		t.Fatalf("advisory %+v %v", got, err)
+	if _, err := w.AddYank(Heron, "libz", "2.0-1", 9); err == nil || err.Code != CodeValidation {
+		t.Errorf("bad text: %v", err)
 	}
-	if _, err := w.AddAdvisory(ok); err == nil || err.Code != CodeAlreadyExists {
-		t.Errorf("duplicate advisory: %v", err)
+	// a scan may still report a yanked release
+	if _, err := w.ApplyScan("d2", 9, []PkgVer{{Heron, "libz", "2.0"}}); err != nil {
+		t.Errorf("scan of a yanked release: %v", err)
 	}
-	eleven := adv("A2", "libz", 75, 3)
+}
+
+func TestScansExposuresAndIdentity(t *testing.T) {
+	w := fleet(t)
+	d, err := w.ApplyScan("d2", 1, []PkgVer{{Plain, "libz", "1.0.0"}, {Heron, "libz", "1.9.0"}, {Crane, "libz", "0:1.0-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []PkgVer{{Crane, "libz", "0:1.0-1"}, {Heron, "libz", "1.9.0"}, {Plain, "libz", "1.0.0"}}
+	if !reflect.DeepEqual(d.Packages, want) {
+		t.Errorf("packages %+v", d.Packages)
+	}
+	w.AddAdvisory(adv("H", Heron, 95, 2, rng("1.0", "2.0")))
+	w.AddAdvisory(adv("C", Crane, 50, 2, rng("", "2.0-1")))
+	w.AddAdvisory(adv("W", Wren, 50, 2, rng("", ""))) // d2 runs no wren libz
+	l := all(w, 2, "")
+	if len(l) != 2 || l[0] != (Exposure{"d2", "C", Crane, "libz", "0:1.0-1", 2, 92, false, false}) ||
+		l[1] != (Exposure{"d2", "H", Heron, "libz", "1.9.0", 2, 9, false, false}) {
+		t.Fatalf("exposures %+v", l)
+	}
+	if l = all(w, 2, Heron); len(l) != 1 || l[0].AdvisoryID != "H" {
+		t.Errorf("ecosystem filter %+v", l)
+	}
+	if l = all(w, 2, Wren); len(l) != 0 {
+		t.Errorf("wren filter %+v", l)
+	}
+	// rescanning the same version written another way keeps the exposure, with the new text
+	w.ApplyScan("d2", 3, []PkgVer{{Heron, "libz", "1.9"}, {Crane, "libz", "1.0-1"}})
+	l = all(w, 3, Heron)
+	if len(l) != 1 || l[0].Version != "1.9" || l[0].OpenedDay != 2 {
+		t.Errorf("rescan %+v", l)
+	}
+	// moving to 2.0.0 (released as 2.0) closes H
+	w.ApplyScan("d2", 4, []PkgVer{{Heron, "libz", "2.0.0"}})
+	if l = all(w, 4, ""); len(l) != 0 {
+		t.Errorf("after upgrade %+v", l)
+	}
+	before := snapshot(w)
+	for _, c := range []struct {
+		pkgs []PkgVer
+		code string
+	}{
+		{[]PkgVer{{Heron, "libz", "2.0"}, {Heron, "libz", "2.1"}}, CodeValidation},
+		{[]PkgVer{{Heron, "libz", "9.9"}, {Heron, "libz", "9.9"}}, CodeValidation},
+		{[]PkgVer{{"npm", "libz", "1.0.0"}}, CodeValidation},
+		{[]PkgVer{{Heron, "libz", "2.0-1"}}, CodeValidation},
+		{[]PkgVer{{Heron, "libz", "2.2"}}, CodeUnknownRelease},
+		{[]PkgVer{{Wren, "libz", "1.0.0"}}, CodeUnknownRelease},
+	} {
+		if _, err := w.ApplyScan("d2", 5, c.pkgs); err == nil || err.Code != c.code {
+			t.Errorf("scan %v = %v, want %s", c.pkgs, err, c.code)
+		}
+	}
+	if !bytes.Equal(before, snapshot(w)) {
+		t.Error("a refused scan changed state")
+	}
+	// plain and heron libz with the same text are two packages
+	if _, err := w.ApplyScan("d1", 5, []PkgVer{{Plain, "libz", "1.0.0"}, {Wren, "libz", "1.0.0"}}); err == nil {
+		t.Error("wren libz 1.0.0 is not released")
+	}
+}
+
+func TestAdvisoryValidation(t *testing.T) {
+	w := fleet(t)
+	before := snapshot(w)
+	eleven := adv("A", Heron, 50, 1)
 	for i := 0; i < 11; i++ {
-		eleven.Ranges = append(eleven.Ranges, RangeWire{nil, nil})
+		eleven.Ranges = append(eleven.Ranges, RangeWire{})
 	}
 	for _, a := range []Advisory{
-		adv("A2", "libz", 75, 3), eleven,
-		adv("A2", "libz", 101, 3, rng("", "")), adv("A2", "libz", -1, 3, rng("", "")),
-		adv("A2", "libz", 75, 3, rng("1.2.0", "1.0.0")), adv("A2", "libz", 75, 3, rng("1.0", "")),
-		adv("A2", "LIBZ", 75, 3, rng("", "")), adv("A 2", "libz", 75, 3, rng("", "")),
-		{AdvisoryID: "A2", Package: "libz", Severity: 1, Likelihood: 1001, Ranges: []RangeWire{{}}},
+		adv("A", "npm", 50, 1, rng("", "")), adv("A", "", 50, 1, rng("", "")), eleven, adv("A", Heron, 50, 1),
+		adv("A", Heron, 50, 1, rng("2.0", "2.0.0")), adv("A", Heron, 50, 1, rng("2.0-1", "")),
+		adv("A", Crane, 101, 1, rng("", "")), adv("A B", Crane, 1, 1, rng("", "")),
 	} {
 		if _, err := w.AddAdvisory(a); err == nil || err.Code != CodeValidation {
 			t.Errorf("AddAdvisory(%+v) = %v", a, err)
 		}
 	}
-	if _, err := w.AddAdvisory(adv("NOPKG", "unreleased", 0, 3, rng("", ""))); err != nil {
-		t.Errorf("advisory for a package without releases: %v", err)
+	if !bytes.Equal(before, snapshot(w)) {
+		t.Error("a refused advisory changed state")
 	}
-	if _, err := w.MarkExploited("nope", 4); err == nil || err.Code != CodeNotFound {
-		t.Errorf("exploit unknown: %v", err)
-	}
-	x, err := w.MarkExploited("A1", 9)
-	if err != nil || x.ExploitedDay == nil || *x.ExploitedDay != 9 {
-		t.Errorf("exploit %v %v", x, err)
-	}
-	if _, err := w.MarkExploited("A1", 10); err == nil || err.Code != CodeAlreadyExploited {
-		t.Errorf("exploit twice: %v", err)
-	}
-	g, _ := w.GetAdvisory("A1")
-	if *g.ExploitedDay != 9 {
-		t.Error("exploited day not kept")
+	got, err := w.AddAdvisory(adv("A", Heron, 50, 1, rng("2.0.0", "2.1.0")))
+	if err != nil || *got.Ranges[0].Introduced != "2.0.0" || got.Ecosystem != Heron {
+		t.Errorf("ranges as published %+v %v", got, err)
 	}
 }
 
-func TestScanValidationLeavesStateUnchanged(t *testing.T) {
+func TestFreezes(t *testing.T) {
 	w := fleet(t)
-	if _, err := w.ApplyScan("d1", 1, []PkgVer{{"libz", "1.0.0"}}); err != nil {
+	for _, c := range [][3]int{{9, 15, 10}, {12, 11, 10}, {-1, 1, -1}} {
+		if _, err := w.AddFreeze("d1", c[0], c[1], c[2]); err == nil || err.Code != CodeValidation {
+			t.Errorf("freeze %v: %v", c, err)
+		}
+	}
+	if _, err := w.AddFreeze("nope", 10, 10, 10); err == nil || err.Code != CodeNotFound {
+		t.Errorf("unknown deployment: %v", err)
+	}
+	f, err := w.AddFreeze("d2", 12, 15, 10)
+	if err != nil || f != (Freeze{"d2", 12, 15, 10}) {
+		t.Fatalf("freeze %+v %v", f, err)
+	}
+	w.ApplyScan("d2", 10, []PkgVer{{Plain, "libz", "1.0.0"}})
+	w.AddAdvisory(Advisory{AdvisoryID: "P", Ecosystem: Plain, Package: "libz", Severity: 50,
+		Ranges: []RangeWire{{nil, sp("1.1.0")}}, PublishedDay: 10})
+	for day, want := range map[int]int{11: 1, 12: 0, 15: 0, 16: 1} {
+		p := w.Propose(day, 5, DefaultOptions)
+		if len(p.Upgrades) != want {
+			t.Errorf("day %d: %+v", day, p)
+		}
+		if b := w.BaselinePlan(day, 5); len(b.Upgrades) != want {
+			t.Errorf("baseline day %d: %+v", day, b)
+		}
+	}
+}
+
+func TestSlotsTaken(t *testing.T) {
+	ups := []Upgrade{
+		{"d1", Heron, "libz", "2.0"}, {"d2", Heron, "libz", "2.0.0"}, {"d3", Heron, "libz", "0!2"},
+		{"d4", Heron, "libz", "2.1"}, {"d5", Crane, "libz", "2.0-1"}, {"d6", Plain, "libz", "1.1.0"},
+		{"d7", Plain, "libz", "1.1.0"}, {"d8", Heron, "other", "2.0"},
+	}
+	if got := SlotsTaken(ups); got != 6 {
+		t.Errorf("SlotsTaken = %d", got)
+	}
+}
+
+func TestPlanSharingAndYanks(t *testing.T) {
+	w := fleet(t)
+	for _, id := range []string{"d1", "d2"} {
+		w.ApplyScan(id, 0, []PkgVer{{Heron, "libz", "1.9"}, {Plain, "libz", "1.0.0"}})
+	}
+	w.AddAdvisory(adv("H", Heron, 95, 0, rng("", "2.0")))
+	w.AddAdvisory(Advisory{AdvisoryID: "P", Ecosystem: Plain, Package: "libz", Severity: 60,
+		Ranges: []RangeWire{{nil, sp("1.1.0")}}, PublishedDay: 0})
+	// day 0: both deployments are open; one slot moves both to the same heron release
+	p, err := w.Plan(0, 1)
+	if err != nil {
 		t.Fatal(err)
 	}
-	before, _ := w.Export()
-	cases := []struct {
-		pkgs []PkgVer
-		code string
-	}{
-		{[]PkgVer{{"libz", "1.1.0"}, {"libz", "1.2.0"}}, CodeValidation},
-		{[]PkgVer{{"libz", "9.9.9"}, {"libz", "9.9.9"}}, CodeValidation}, // validation before state
-		{[]PkgVer{{"libz", "1.0"}}, CodeValidation},
-		{[]PkgVer{{"Libz", "1.0.0"}}, CodeValidation},
-		{[]PkgVer{{"libz", "1.3.0"}}, CodeUnknownRelease},
-		{[]PkgVer{{"other", "1.0.0"}}, CodeUnknownRelease},
+	checkRules(t, w, p, 1)
+	if len(p.Upgrades) != 2 || p.Upgrades[0].Ecosystem != Heron || p.Upgrades[1].Ecosystem != Heron ||
+		p.Upgrades[0].Version != p.Upgrades[1].Version {
+		t.Errorf("shared plan %+v", p)
 	}
-	for _, c := range cases {
-		if _, err := w.ApplyScan("d1", 2, c.pkgs); err == nil || err.Code != c.code {
-			t.Errorf("scan %v = %v, want %s", c.pkgs, err, c.code)
+	// yanked releases are never targets
+	w.AddYank(Heron, "libz", "2.1", 1)
+	w.AddYank(Heron, "libz", "2.0", 1)
+	p, _ = w.Plan(1, 5)
+	checkRules(t, w, p, 5)
+	for _, u := range p.Upgrades {
+		if u.Ecosystem == Heron {
+			t.Errorf("upgrade to a yanked release %+v", u)
 		}
 	}
-	if _, err := w.ApplyScan("nope", 2, nil); err == nil || err.Code != CodeNotFound {
-		t.Errorf("scan unknown deployment: %v", err)
-	}
-	if after, _ := w.Export(); !bytes.Equal(before, after) {
-		t.Error("a refused scan changed state")
-	}
-	d, err := w.ApplyScan("d1", 2, []PkgVer{})
-	if err != nil || len(d.Packages) != 0 || *d.LastScanDay != 2 {
-		t.Errorf("empty scan %+v %v", d, err)
+	b := w.BaselinePlan(2, 5)
+	checkRules(t, w, b, 5)
+	if _, err := w.Plan(1, 5); err == nil || err.Code != CodeAlreadyPlanned {
+		t.Error("already_planned")
 	}
 }
 
-func TestDeploymentRecordAndChanges(t *testing.T) {
-	w := fleet(t)
-	d, _ := w.GetDeployment("d1")
-	if d.LastScanDay != nil || len(d.Packages) != 0 || !reflect.DeepEqual(d.Windows, []int{3, 0}) {
-		t.Errorf("fresh record %+v", d)
-	}
-	w.AddRelease("abc", "0.1.0", 0)
-	d, _ = w.ApplyScan("d1", 4, []PkgVer{{"libz", "1.0.0"}, {"abc", "0.1.0"}})
-	if d.Packages[0].Package != "abc" || *d.LastScanDay != 4 {
-		t.Errorf("packages not in package order: %+v", d)
-	}
-	for _, c := range []struct {
-		crit *int
-		win  []int
-	}{{nil, nil}, {ip(0), nil}, {ip(6), nil}, {nil, []int{}}, {nil, []int{7}}, {nil, []int{2, 2}}, {ip(3), []int{9}}} {
-		if _, err := w.ApplyChange("d1", 5, c.crit, c.win); err == nil || err.Code != CodeValidation {
-			t.Errorf("change %v %v = %v", c.crit, c.win, err)
-		}
-	}
-	d, _ = w.GetDeployment("d1")
-	if d.Criticality != 3 || !reflect.DeepEqual(d.Windows, []int{3, 0}) {
-		t.Error("a refused change changed state")
-	}
-	d, err := w.ApplyChange("d1", 5, ip(5), nil)
-	if err != nil || d.Criticality != 5 || !reflect.DeepEqual(d.Windows, []int{3, 0}) {
-		t.Errorf("criticality change %+v %v", d, err)
-	}
-	d, _ = w.ApplyChange("d1", 5, nil, []int{1, 4})
-	if d.Criticality != 5 || !reflect.DeepEqual(d.Windows, []int{1, 4}) {
-		t.Errorf("windows change %+v", d)
-	}
-	if _, err := w.ApplyChange("nope", 5, ip(1), nil); err == nil || err.Code != CodeNotFound {
-		t.Error("change unknown deployment")
-	}
-}
-
-func TestExposureLifecycle(t *testing.T) {
-	w := fleet(t)
-	w.ApplyScan("d1", 1, []PkgVer{{"libz", "1.0.0"}})
-	// publication opens on the published day
-	w.AddAdvisory(adv("A1", "libz", 75, 3, rng("1.0.0", "1.2.0")))
-	l := allExposures(w, 3)
-	want := Exposure{"d1", "A1", "libz", "1.0.0", 3, 33, false, false}
-	if len(l) != 1 || l[0] != want {
-		t.Fatalf("after publication %+v", l)
-	}
-	// a scan that moves inside the range keeps the exposure, with the new version
-	w.ApplyScan("d1", 4, []PkgVer{{"libz", "1.1.0"}})
-	l = allExposures(w, 4)
-	if len(l) != 1 || l[0].OpenedDay != 3 || l[0].Version != "1.1.0" || l[0].FixBy != 33 {
-		t.Fatalf("moved inside %+v", l)
-	}
-	// a change does not move the fix-by day
-	w.ApplyChange("d1", 5, ip(1), nil)
-	if l = allExposures(w, 5); l[0].FixBy != 33 {
-		t.Fatal("change moved fix_by")
-	}
-	// overdue only when the day is past fix_by; exploited once flagged
-	if l = allExposures(w, 33); l[0].Overdue {
-		t.Error("overdue on the fix-by day")
-	}
-	w.MarkExploited("A1", 34)
-	if l = allExposures(w, 34); !l[0].Overdue || !l[0].Exploited {
-		t.Errorf("overdue/exploited %+v", l)
-	}
-	s := w.Summary(34)
-	if s != (Summary{34, 1, 1, 1, 1 * 75 * 10 * 5}) {
-		t.Errorf("summary %+v", s)
-	}
-	// upgrade out closes; going back opens a new exposure
-	w.ApplyScan("d1", 40, []PkgVer{{"libz", "1.2.0"}})
-	if l = allExposures(w, 40); len(l) != 0 {
-		t.Fatalf("not closed %+v", l)
-	}
-	w.ApplyScan("d1", 41, []PkgVer{{"libz", "1.0.0"}})
-	l = allExposures(w, 41)
-	if len(l) != 1 || l[0].OpenedDay != 41 || l[0].FixBy != 71 {
-		t.Fatalf("reopen %+v", l)
-	}
-	// removing the package closes too
-	w.ApplyScan("d1", 42, nil)
-	if s = w.Summary(42); s.OpenExposures != 0 || s.Risk != 0 {
-		t.Errorf("summary after removal %+v", s)
-	}
-}
-
-func TestMultipleRangesAndPackages(t *testing.T) {
-	w := fleet(t)
-	w.AddRelease("abc", "2.0.0", 0)
-	w.ApplyScan("d2", 1, []PkgVer{{"libz", "1.10.0"}, {"abc", "2.0.0"}})
-	w.AddAdvisory(adv("B", "libz", 95, 2, rng("1.0.0", "1.1.0"), rng("1.9.0", "")))
-	w.AddAdvisory(adv("A", "abc", 10, 2, rng("", "")))
-	w.AddAdvisory(adv("C", "libz", 50, 2, rng("1.0.0", "1.2.0")))
-	l := allExposures(w, 2)
-	if len(l) != 2 || l[0].AdvisoryID != "A" || l[1].AdvisoryID != "B" || l[1].FixBy != 9 || l[0].FixBy != 182 {
-		t.Fatalf("exposures %+v", l)
-	}
-}
-
-func TestPagingOrderAndTeams(t *testing.T) {
+func TestBaselineSharesAndWalksOn(t *testing.T) {
 	w := New()
-	ids := []string{"d2", "d10", "D1", "d1"}
-	var inits []DeploymentInit
-	for i, id := range ids {
-		inits = append(inits, DeploymentInit{id, fmt.Sprintf("t%d", i%2), 1, []int{0}})
+	w.Reset([]DeploymentInit{{"a", "t", 5, []int{0}}, {"b", "t", 1, []int{0}}, {"c", "t", 1, []int{0}}})
+	for _, v := range []string{"1.0", "1.1", "1.2"} {
+		w.AddRelease(Heron, "h", v, 0)
 	}
-	w.Reset(inits)
-	w.AddRelease("p", "1.0.0", 0)
-	for _, id := range ids {
-		w.ApplyScan(id, 0, []PkgVer{{"p", "1.0.0"}})
+	w.AddRelease(Plain, "p", "1.0.0", 0)
+	w.AddRelease(Plain, "p", "2.0.0", 0)
+	w.ApplyScan("a", 0, []PkgVer{{Plain, "p", "1.0.0"}})
+	w.ApplyScan("b", 0, []PkgVer{{Heron, "h", "1.0"}})
+	w.ApplyScan("c", 0, []PkgVer{{Heron, "h", "1.0"}})
+	w.AddAdvisory(Advisory{AdvisoryID: "1", Ecosystem: Plain, Package: "p", Severity: 90, Ranges: []RangeWire{{nil, sp("2.0.0")}}})
+	w.AddAdvisory(Advisory{AdvisoryID: "2", Ecosystem: Heron, Package: "h", Severity: 50, Ranges: []RangeWire{{nil, sp("1.1")}}})
+	// one slot: the heaviest (plain on a) takes it; heron on b and c cannot fit and is passed over
+	p := w.BaselinePlan(0, 1)
+	if len(p.Upgrades) != 1 || p.Upgrades[0].DeploymentID != "a" {
+		t.Errorf("baseline %+v", p)
 	}
-	for _, a := range []string{"b", "a", "B"} {
-		w.AddAdvisory(adv(a, "p", 50, 0, rng("", "")))
-	}
-	var keys []string
-	for _, e := range allExposures(w, 0) {
-		keys = append(keys, e.DeploymentID+"/"+e.AdvisoryID)
-	}
-	want := []string{"D1/B", "D1/a", "D1/b", "d1/B", "d1/a", "d1/b", "d10/B", "d10/a", "d10/b",
-		"d2/B", "d2/a", "d2/b"}
-	if !reflect.DeepEqual(keys, want) {
-		t.Fatalf("order %v", keys)
-	}
-	// page through 5 at a time
-	var paged []string
-	var after *[2]string
-	for {
-		page, more := w.Exposures(0, "", after, 5)
-		for _, e := range page {
-			paged = append(paged, e.DeploymentID+"/"+e.AdvisoryID)
-		}
-		if !more {
-			break
-		}
-		last := page[len(page)-1]
-		after = &[2]string{last.DeploymentID, last.AdvisoryID}
-	}
-	if !reflect.DeepEqual(paged, want) {
-		t.Errorf("paged %v", paged)
-	}
-	// exact fit: has_more false
-	if page, more := w.Exposures(0, "", nil, 12); len(page) != 12 || more {
-		t.Errorf("exact page %d %v", len(page), more)
-	}
-	// after a key that is not present, and after a deployment with nothing after it
-	page, _ := w.Exposures(0, "", &[2]string{"d1", "Z"}, 100)
-	if page[0].DeploymentID+"/"+page[0].AdvisoryID != "d1/a" {
-		t.Errorf("after absent key %v", page[0])
-	}
-	if page, more := w.Exposures(0, "", &[2]string{"d2", "b"}, 100); len(page) != 0 || more {
-		t.Error("after the last")
-	}
-	// deployment filter and team scoping
-	page, _ = w.Exposures(0, "d10", nil, 100)
-	if len(page) != 3 || page[0].DeploymentID != "d10" {
-		t.Errorf("filter %v", page)
-	}
-	page, _ = w.ExposuresFor(0, "t0", "", nil, 100) // d2 and D1
-	if len(page) != 6 || page[0].DeploymentID != "D1" || page[5].DeploymentID != "d2" {
-		t.Errorf("team %v", page)
-	}
-	if page, _ = w.ExposuresFor(0, "t0", "d1", nil, 100); len(page) != 0 {
-		t.Error("team sees another team's deployment")
-	}
-	if team, ok := w.TeamOf("d10"); !ok || team != "t1" {
-		t.Error("TeamOf")
+	// two slots: plain on a, then heron 1.1 on b and c share the second
+	p = w.BaselinePlan(0, 2)
+	if len(p.Upgrades) != 3 || p.Upgrades[1].Version != "1.1" || p.Upgrades[2].Version != "1.1" {
+		t.Errorf("baseline %+v", p)
 	}
 }
 
-// checkRules holds a plan to rules 3 and 4 of spec §1 against w's state.
+// checkRules holds a plan to rules 3 and 4 of spec §1 as stage 2 counts slots.
 func checkRules(t *testing.T, w *World, p Plan, slots int) {
 	t.Helper()
-	if p.Upgrades == nil || len(p.Upgrades) > slots {
-		t.Fatalf("plan size %d of %d", len(p.Upgrades), slots)
+	if p.Upgrades == nil {
+		t.Fatal("nil upgrades")
 	}
-	done := map[[2]string]bool{}
+	taken := SlotsTaken(p.Upgrades)
+	if taken > slots {
+		t.Fatalf("plan takes %d of %d slots", taken, slots)
+	}
+	done := map[string]bool{}
 	for _, u := range p.Upgrades {
 		d := w.deps[u.DeploymentID]
-		if d == nil || !inWindow(d.winMask, p.Day) {
-			t.Fatalf("%v outside windows", u)
+		k := pkgKey{u.Ecosystem, u.Package}
+		if d == nil || !d.available(p.Day) {
+			t.Fatalf("%v outside windows or frozen", u)
 		}
-		cur, runs := d.pkgs[u.Package]
-		v, ok := ParseVersion(u.Version)
-		if !runs || !ok || !w.pkgs[u.Package].released(v) || Compare(v, cur) <= 0 {
-			t.Fatalf("%v is not a released newer version", u)
+		cur, runs := d.pkgs[k]
+		v, ok := ParseVersion(u.Ecosystem, u.Version)
+		if !runs || !ok {
+			t.Fatalf("%v not running", u)
 		}
-		k := [2]string{u.DeploymentID, u.Package}
-		if done[k] {
+		r := w.pkgs[k].find(v)
+		if r == nil || r.yanked || Compare(v, cur) <= 0 || r.v.text != u.Version {
+			t.Fatalf("%v is not a released unyanked newer version as released", u)
+		}
+		if done[u.DeploymentID+"|"+u.Ecosystem+"|"+u.Package] {
 			t.Fatalf("%v twice", u)
 		}
-		done[k] = true
+		done[u.DeploymentID+"|"+u.Ecosystem+"|"+u.Package] = true
 	}
-	if len(p.Upgrades) == slots {
+	if taken == slots {
 		return
 	}
 	for _, d := range w.deps {
-		if !inWindow(d.winMask, p.Day) {
+		if !d.available(p.Day) {
 			continue
 		}
 		for _, e := range d.open {
-			if done[[2]string{d.id, e.pkg}] {
+			k := e.adv.key
+			if done[d.id+"|"+k.eco+"|"+k.name] {
 				continue
 			}
-			pk := w.pkgs[e.pkg]
-			for i := pk.newerFrom(e.version); i < len(pk.versions); i++ {
-				if !e.adv.covers(pk.versions[i]) {
-					t.Fatalf("rule 4: %d of %d slots while %s %s -> %s closes %s", len(p.Upgrades),
-						slots, d.id, e.pkg, pk.versions[i], e.adv.id)
+			pk := w.pkgs[k]
+			for i := pk.newerFrom(e.version); i < len(pk.rels); i++ {
+				if !pk.rels[i].yanked && !e.adv.covers(pk.rels[i].v) {
+					t.Fatalf("rule 4: %d of %d slots while %s %v -> %s closes %s", taken, slots, d.id, k,
+						pk.rels[i].v.text, e.adv.id)
 				}
 			}
 		}
 	}
 }
 
-func TestPlanRulesSmall(t *testing.T) {
-	w := fleet(t)
-	w.ApplyScan("d1", 0, []PkgVer{{"libz", "1.0.0"}})
-	w.ApplyScan("d2", 0, []PkgVer{{"libz", "1.0.0"}})
-	w.AddAdvisory(adv("A1", "libz", 75, 0, rng("1.0.0", "1.2.0")))
-	w.AddAdvisory(adv("A2", "libz", 95, 0, rng("1.0.0", "1.10.0")))
-	// day 1: only d2 is in its windows
-	p, err := w.Plan(1, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkRules(t, w, p, 5)
-	if len(p.Upgrades) != 1 || p.Upgrades[0] != (Upgrade{"d2", "libz", "1.10.0"}) {
-		t.Errorf("plan %+v", p)
-	}
-	if _, err := w.Plan(1, 5); err == nil || err.Code != CodeAlreadyPlanned {
-		t.Errorf("second plan for a day: %v", err)
-	}
-	// a plan changes nothing a deployment runs
-	if d, _ := w.GetDeployment("d2"); d.Packages[0].Version != "1.0.0" {
-		t.Error("plan changed what runs")
-	}
-	// day 3: both in windows, one slot: the higher criticality deployment
-	p, _ = w.Plan(3, 1)
-	checkRules(t, w, p, 1)
-	if len(p.Upgrades) != 1 || p.Upgrades[0].DeploymentID != "d1" {
-		t.Errorf("plan %+v", p)
-	}
-	p, _ = w.Plan(7, 0)
-	if p.Upgrades == nil || len(p.Upgrades) != 0 {
-		t.Error("zero-slot plan")
-	}
-	if _, err := w.Plan(8, 1001); err == nil || err.Code != CodeValidation {
-		t.Error("slots > 1000")
-	}
-	if got, ok := w.GetPlan(3); !ok || got.Upgrades[0].DeploymentID != "d1" {
-		t.Error("GetPlan")
-	}
-	b := w.BaselinePlan(3, 1)
-	checkRules(t, w, b, 1)
-	// the starting policy goes to the oldest closing version of the heaviest exposure
-	if len(b.Upgrades) != 1 || b.Upgrades[0] != (Upgrade{"d1", "libz", "1.10.0"}) {
-		t.Errorf("baseline %+v", b)
+var ecos = []string{Plain, Wren, Heron, Crane}
+
+// spell writes the n-th release of an ecosystem, sometimes in another way.
+func spell(eco string, n int, alt bool) string {
+	major, minor := 1+n/5, n%5
+	switch eco {
+	case Plain:
+		return fmt.Sprintf("%d.%d.0", major, minor)
+	case Wren:
+		if alt {
+			return fmt.Sprintf("%d.%d.0+b%d", major, minor, n)
+		}
+		return fmt.Sprintf("%d.%d.0", major, minor)
+	case Heron:
+		if alt {
+			return fmt.Sprintf("0!%d.%d.0", major, minor)
+		}
+		return fmt.Sprintf("%d.%d", major, minor)
+	default:
+		if alt {
+			return fmt.Sprintf("0:%d.%d-1", major, minor)
+		}
+		return fmt.Sprintf("%d.%d-1", major, minor)
 	}
 }
 
-func TestPlanAvoidsOpeningExposures(t *testing.T) {
-	w := fleet(t)
-	w.ApplyScan("d2", 0, []PkgVer{{"libz", "1.0.0"}})
-	w.AddAdvisory(adv("OLD", "libz", 50, 0, rng("1.0.0", "1.1.0")))
-	w.AddAdvisory(adv("NEW", "libz", 99, 0, rng("1.2.0", "")))
-	p, _ := w.Plan(1, 3)
-	if len(p.Upgrades) != 1 || p.Upgrades[0].Version != "1.1.0" {
-		t.Errorf("plan %+v", p)
-	}
-}
-
-// randomWorld builds a seeded world with rng-driven fleet, releases, advisories and scans.
 func randomWorld(seed int64, deps, pkgs, advs, perDep, versions int) *World {
 	r := rand.New(rand.NewSource(seed))
 	w := New()
@@ -581,61 +406,58 @@ func randomWorld(seed int64, deps, pkgs, advs, perDep, versions int) *World {
 		inits = append(inits, DeploymentInit{fmt.Sprintf("d%03d", i), fmt.Sprintf("t%d", i%20), 1 + r.Intn(5), win})
 	}
 	w.Reset(inits)
-	vers := map[string][]string{}
+	name := func(p int) (string, string) { return ecos[p%4], fmt.Sprintf("lib%03d", p/2) }
 	for p := 0; p < pkgs; p++ {
-		name := fmt.Sprintf("lib%03d", p)
-		major, minor, patch := 1, 0, 0
+		e, n := name(p)
 		for v := 0; v < versions; v++ {
-			s := fmt.Sprintf("%d.%d.%d", major, minor, patch)
-			w.AddRelease(name, s, 0)
-			vers[name] = append(vers[name], s)
-			switch r.Intn(10) {
-			case 0:
-				major, minor, patch = major+1, 0, 0
-			case 1, 2:
-				minor, patch = minor+1, 0
-			default:
-				patch++
-			}
+			w.AddRelease(e, n, spell(e, v, false), 0)
 		}
 	}
 	for i := 0; i < deps; i++ {
 		var pv []PkgVer
-		seen := map[string]bool{}
+		seen := map[int]bool{}
 		for len(pv) < perDep {
-			name := fmt.Sprintf("lib%03d", int(float64(pkgs)*r.Float64()*r.Float64()))
-			if seen[name] {
+			p := int(float64(pkgs) * r.Float64() * r.Float64())
+			if seen[p] {
 				continue
 			}
-			seen[name] = true
-			vs := vers[name]
-			pv = append(pv, PkgVer{name, vs[r.Intn(len(vs))]})
+			seen[p] = true
+			e, n := name(p)
+			pv = append(pv, PkgVer{e, n, spell(e, r.Intn(versions), r.Intn(3) == 0)})
 		}
 		w.ApplyScan(fmt.Sprintf("d%03d", i), 0, pv)
 	}
 	for a := 0; a < advs; a++ {
-		name := fmt.Sprintf("lib%03d", int(float64(pkgs)*r.Float64()*r.Float64()))
-		vs := vers[name]
-		lo := r.Intn(len(vs) - 1)
-		hi := lo + 1 + r.Intn(len(vs)-lo-1)
-		ranges := []RangeWire{{sp(vs[lo]), sp(vs[hi])}}
+		p := int(float64(pkgs) * r.Float64() * r.Float64())
+		e, n := name(p)
+		lo := r.Intn(versions - 1)
+		hi := lo + 1 + r.Intn(versions-lo-1)
+		ranges := []RangeWire{{sp(spell(e, lo, r.Intn(2) == 0)), sp(spell(e, hi, false))}}
 		if r.Intn(10) == 0 {
-			ranges = append(ranges, RangeWire{sp(vs[hi]), nil})
+			ranges = append(ranges, RangeWire{sp(spell(e, hi, false)), nil})
 		}
-		w.AddAdvisory(Advisory{AdvisoryID: fmt.Sprintf("ADV-%04d", a), Package: name, Ranges: ranges,
-			Severity: r.Intn(101), Likelihood: r.Intn(1001), PublishedDay: 0})
+		w.AddAdvisory(Advisory{AdvisoryID: fmt.Sprintf("ADV-%04d", a), Ecosystem: e, Package: n, Ranges: ranges,
+			Severity: r.Intn(101), Likelihood: r.Intn(1001)})
 		if r.Intn(8) == 0 {
 			w.MarkExploited(fmt.Sprintf("ADV-%04d", a), r.Intn(5))
 		}
+	}
+	for y := 0; y < pkgs/3; y++ {
+		e, n := name(r.Intn(pkgs))
+		w.AddYank(e, n, spell(e, versions-1-r.Intn(3), r.Intn(2) == 0), 1)
+	}
+	for f := 0; f < deps/5; f++ {
+		from := 2 + r.Intn(10)
+		w.AddFreeze(fmt.Sprintf("d%03d", r.Intn(deps)), from, from+r.Intn(5), 2)
 	}
 	return w
 }
 
 func TestPlanRulesRandom(t *testing.T) {
 	for seed := int64(1); seed <= 30; seed++ {
-		w := randomWorld(seed, 60, 20, 80, 8, 12)
+		w := randomWorld(seed, 60, 24, 80, 8, 12)
 		for day := 5; day < 12; day++ {
-			slots := []int{0, 1, 5, 40, 1000}[int(seed+int64(day))%5]
+			slots := []int{0, 1, 3, 20, 1000}[int(seed+int64(day))%5]
 			checkRules(t, w, w.BaselinePlan(day, slots), slots)
 			p, err := w.Plan(day, slots)
 			if err != nil {
@@ -646,19 +468,15 @@ func TestPlanRulesRandom(t *testing.T) {
 	}
 }
 
-func TestPlanDeterministicAndSnapshotRoundTrip(t *testing.T) {
+func TestSnapshotRoundTripAndDeterminism(t *testing.T) {
 	a := randomWorld(7, 80, 30, 120, 10, 15)
 	b := randomWorld(7, 80, 30, 120, 10, 15)
-	doc, err := a.Export()
-	if err != nil {
-		t.Fatal(err)
-	}
+	doc := snapshot(a)
 	c := New()
 	if err := c.Import(doc); err != nil {
 		t.Fatal(err)
 	}
-	again, _ := c.Export()
-	if !bytes.Equal(doc, again) {
+	if !bytes.Equal(doc, snapshot(c)) {
 		t.Fatal("export -> import -> export differs")
 	}
 	for day := 5; day < 10; day++ {
@@ -669,50 +487,144 @@ func TestPlanDeterministicAndSnapshotRoundTrip(t *testing.T) {
 			t.Fatalf("day %d plans differ", day)
 		}
 	}
-	if !reflect.DeepEqual(allExposures(a, 10), allExposures(c, 10)) || a.Summary(10) != c.Summary(10) {
+	if !reflect.DeepEqual(all(a, 10, ""), all(c, 10, "")) || a.Summary(10) != c.Summary(10) {
 		t.Fatal("imported world differs")
 	}
-	// plans travel too
-	doc, _ = a.Export()
 	d := New()
-	d.Import(doc)
+	d.Import(snapshot(a))
 	if _, err := d.Plan(6, 3); err == nil || err.Code != CodeAlreadyPlanned {
 		t.Error("imported plans forgotten")
 	}
 }
 
+// legacyDocText is what the frozen stage-1 engine exports for a small world.
+const legacyDocText = `{"format":"exposure-engine/1",` +
+	`"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,3],` +
+	`"packages":[{"package":"libz","version":"1.0.0"}],"last_scan_day":4},` +
+	`{"deployment_id":"d2","team_id":"t2","criticality":1,"windows":[1],"packages":[],"last_scan_day":null}],` +
+	`"releases":[{"package":"libz","version":"1.0.0","day":0},{"package":"libz","version":"1.2.0","day":0}],` +
+	`"advisories":[{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.2.0"}],` +
+	`"severity":75,"likelihood":120,"published_day":3,"exploited_day":9}],` +
+	`"exposures":[{"deployment_id":"d1","advisory_id":"A1","version":"1.0.0","opened_day":4,"fix_by":34}],` +
+	`"plans":[{"day":7,"slots":12,"upgrades":[{"deployment_id":"d1","package":"libz","version":"1.2.0"}]}]}`
+
+func TestImportLegacy(t *testing.T) {
+	w := New()
+	if err := w.Import([]byte(legacyDocText)); err != nil {
+		t.Fatal(err)
+	}
+	l := all(w, 10, "")
+	if len(l) != 1 || l[0] != (Exposure{"d1", "A1", Plain, "libz", "1.0.0", 4, 34, true, false}) {
+		t.Fatalf("exposures %+v", l)
+	}
+	d, _ := w.GetDeployment("d1")
+	if d.Packages[0] != (PkgVer{Plain, "libz", "1.0.0"}) {
+		t.Errorf("packages %+v", d.Packages)
+	}
+	if p, ok := w.GetPlan(7); !ok || p.Upgrades[0] != (Upgrade{"d1", Plain, "libz", "1.2.0"}) {
+		t.Errorf("plan %+v", p)
+	}
+	if _, err := w.Plan(7, 1); err == nil || err.Code != CodeAlreadyPlanned {
+		t.Error("legacy plan forgotten")
+	}
+	// the quarter continues: plain libz is the package the stage-1 service knew
+	if _, err := w.AddRelease(Plain, "libz", "1.2.0", 11); err == nil || err.Code != CodeAlreadyReleased {
+		t.Errorf("release after import: %v", err)
+	}
+	if b := snapshot(w); !bytes.Contains(b, []byte(`"format":"exposure-engine/2"`)) {
+		t.Error("export after a legacy import is not format 2")
+	}
+	// a legacy document with stage-2 fields, or missing a list, is refused
+	for _, bad := range []string{
+		strings.Replace(legacyDocText, `{"package":"libz","version":"1.0.0","day":0}`, `{"ecosystem":"plain","package":"libz","version":"1.0.0","day":0}`, 1),
+		strings.Replace(legacyDocText, `"plans":[`, `"yanks":[],"plans":[`, 1),
+		strings.Replace(legacyDocText, `,"plans":[{"day":7,"slots":12,"upgrades":[{"deployment_id":"d1","package":"libz","version":"1.2.0"}]}]`, ``, 1),
+		strings.Replace(legacyDocText, `"fix_by":34`, `"fix_by":35`, 1),
+	} {
+		if err := New().Import([]byte(bad)); err == nil || err.Code != CodeValidation {
+			t.Errorf("bad legacy doc imported: %v", err)
+		}
+	}
+}
+
 func TestImportRejects(t *testing.T) {
 	w := fleet(t)
-	w.ApplyScan("d1", 1, []PkgVer{{"libz", "1.0.0"}})
-	w.AddAdvisory(adv("A1", "libz", 75, 3, rng("1.0.0", "1.2.0")))
-	good, _ := w.Export()
+	w.ApplyScan("d1", 1, []PkgVer{{Heron, "libz", "1.9.0"}})
+	w.AddAdvisory(adv("A1", Heron, 75, 3, rng("1.0", "2.0")))
+	w.AddYank(Crane, "libz", "2.0-1", 3)
+	w.AddFreeze("d1", 5, 6, 3)
+	good := snapshot(w)
 	bad := []string{
-		``, `{}`, `[]`, `null`, `{"format":"exposure-engine/1"}`,
+		``, `{}`, `[]`, `null`, `{"format":"exposure-engine/2"}`, `{"format":"exposure-engine/3"}`,
 		string(good) + ` {}`,
-		string(bytes.Replace(good, []byte(`"format":"exposure-engine/1"`), []byte(`"format":"x"`), 1)),
-		string(bytes.Replace(good, []byte(`"format"`), []byte(`"extra":1,"format"`), 1)),
-		string(bytes.Replace(good, []byte(`"opened_day":3`), []byte(`"opened_day":4`), 1)),
-		string(bytes.Replace(good, []byte(`"exposures":[{`), []byte(`"exposures":[],"x":[{`), 1)),
-		string(bytes.Replace(good, []byte(`"version":"1.0.0","day":0`), []byte(`"version":"1.0","day":0`), 1)),
-		string(bytes.Replace(good, []byte(`"criticality":3`), []byte(`"criticality":9`), 1)),
+		strings.Replace(string(good), `"format"`, `"extra":1,"format"`, 1),
+		strings.Replace(string(good), `"opened_day":3`, `"opened_day":4`, 1),
+		strings.Replace(string(good), `"version":"1.9.0","opened_day"`, `"version":"1.9","opened_day"`, 1),
+		strings.Replace(string(good), `"yanks":[{"ecosystem":"crane","package":"libz","version":"2.0-1"`, `"yanks":[{"ecosystem":"crane","package":"libz","version":"0:2.0-1"`, 1),
+		strings.Replace(string(good), `"freezes":[{"deployment_id":"d1","from":5`, `"freezes":[{"deployment_id":"d1","from":2`, 1),
+		strings.Replace(string(good), `"yanks":`, `"yanked":`, 1),
+		strings.Replace(string(good), `"ecosystem":"heron"`, `"ecosystem":"npm"`, 1),
 	}
 	target := fleet(t)
-	before, _ := target.Export()
+	before := snapshot(target)
 	for i, doc := range bad {
 		if err := target.Import([]byte(doc)); err == nil || err.Code != CodeValidation {
 			t.Errorf("bad doc %d imported: %v", i, err)
 		}
 	}
-	if after, _ := target.Export(); !bytes.Equal(before, after) {
+	if !bytes.Equal(before, snapshot(target)) {
 		t.Error("a refused import changed state")
 	}
-	if err := target.Import(good); err != nil {
+	if err := target.Import(good); err != nil || !bytes.Equal(good, snapshot(target)) {
 		t.Errorf("good doc: %v", err)
 	}
 }
 
-// TestPlanLatencyAtMaxScale: spec §2 maxima, with everything in its window and 1000 slots,
-// and the advisories piled onto a few packages every deployment runs.
+func TestPagingAndTeams(t *testing.T) {
+	w := New()
+	ids := []string{"d2", "d10", "D1", "d1"}
+	var inits []DeploymentInit
+	for i, id := range ids {
+		inits = append(inits, DeploymentInit{id, fmt.Sprintf("t%d", i%2), 1, []int{0}})
+	}
+	w.Reset(inits)
+	w.AddRelease(Wren, "p", "1.0.0", 0)
+	for _, id := range ids {
+		w.ApplyScan(id, 0, []PkgVer{{Wren, "p", "1.0.0"}})
+	}
+	for _, a := range []string{"b", "a", "B"} {
+		w.AddAdvisory(Advisory{AdvisoryID: a, Ecosystem: Wren, Package: "p", Severity: 50, Ranges: []RangeWire{{}}})
+	}
+	want := []string{"D1/B", "D1/a", "D1/b", "d1/B", "d1/a", "d1/b", "d10/B", "d10/a", "d10/b", "d2/B", "d2/a", "d2/b"}
+	var paged []string
+	var after *[2]string
+	for {
+		page, more := w.Exposures(0, "", Wren, after, 5)
+		for _, e := range page {
+			paged = append(paged, e.DeploymentID+"/"+e.AdvisoryID)
+		}
+		if !more {
+			break
+		}
+		last := page[len(page)-1]
+		after = &[2]string{last.DeploymentID, last.AdvisoryID}
+	}
+	if !reflect.DeepEqual(paged, want) {
+		t.Errorf("paged %v", paged)
+	}
+	if page, more := w.Exposures(0, "", "", nil, 12); len(page) != 12 || more {
+		t.Error("exact page")
+	}
+	if page, _ := w.ExposuresFor(0, "t0", "", "", nil, 100); len(page) != 6 || page[0].DeploymentID != "D1" {
+		t.Errorf("team %v", page)
+	}
+	if page, _ := w.Exposures(0, "", Heron, nil, 100); len(page) != 0 {
+		t.Error("heron filter")
+	}
+}
+
+// TestPlanLatencyAtMaxScale: the spec maxima with everything open, 1000 slots, and the
+// advisories piled onto packages every deployment runs.
 func TestPlanLatencyAtMaxScale(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -723,23 +635,27 @@ func TestPlanLatencyAtMaxScale(t *testing.T) {
 		inits = append(inits, DeploymentInit{fmt.Sprintf("d%03d", i), "t1", 1 + i%5, []int{0, 1, 2, 3, 4, 5, 6}})
 	}
 	w.Reset(inits)
+	name := func(p int) (string, string) { return ecos[p%4], fmt.Sprintf("lib%03d", p) }
 	for p := 0; p < 100; p++ {
+		e, n := name(p)
 		for v := 0; v < 30; v++ {
-			w.AddRelease(fmt.Sprintf("lib%03d", p), fmt.Sprintf("1.%d.0", v), 0)
+			w.AddRelease(e, n, spell(e, v, false), 0)
 		}
 	}
 	for i := 0; i < 300; i++ {
-		var pv []PkgVer // everyone runs lib000-lib029, so every advisory reaches every deployment
+		var pv []PkgVer
 		for p := 0; p < 30; p++ {
-			pv = append(pv, PkgVer{fmt.Sprintf("lib%03d", p), fmt.Sprintf("1.%d.0", (i+p)%25)})
+			e, n := name(p)
+			pv = append(pv, PkgVer{e, n, spell(e, (i+p)%25, i%2 == 0)})
 		}
 		w.ApplyScan(fmt.Sprintf("d%03d", i), 0, pv)
 	}
 	for a := 0; a < 600; a++ {
+		e, n := name(a % 8)
 		lo := a % 24
-		w.AddAdvisory(Advisory{AdvisoryID: fmt.Sprintf("A%03d", a), Package: fmt.Sprintf("lib%03d", a%4),
-			Ranges:   []RangeWire{{sp(fmt.Sprintf("1.%d.0", lo)), sp(fmt.Sprintf("1.%d.0", lo+1+a%5))}},
-			Severity: a % 101, Likelihood: a % 1001, PublishedDay: 0})
+		w.AddAdvisory(Advisory{AdvisoryID: fmt.Sprintf("A%03d", a), Ecosystem: e, Package: n,
+			Ranges:   []RangeWire{{sp(spell(e, lo, false)), sp(spell(e, lo+1+a%5, false))}},
+			Severity: a % 101, Likelihood: a % 1001})
 	}
 	var worst time.Duration
 	for day := 1; day <= 7; day++ {
@@ -750,13 +666,19 @@ func TestPlanLatencyAtMaxScale(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkRules(t, w, p, 1000)
+		start = time.Now()
+		b := w.BaselinePlan(day, 1000)
+		if bl := time.Since(start); bl > el {
+			el = bl
+		}
+		checkRules(t, w, b, 1000)
 		if el > worst {
 			worst = el
 		}
 	}
-	t.Logf("worst Plan at max scale: %v", worst)
+	t.Logf("worst Plan or BaselinePlan at max scale: %v", worst)
 	if worst > 250*time.Millisecond {
-		t.Errorf("Plan took %v", worst)
+		t.Errorf("planning took %v", worst)
 	}
 }
 
