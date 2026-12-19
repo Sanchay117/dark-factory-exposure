@@ -212,14 +212,6 @@ func (s *server) mutate(r *http.Request, op *opDef, id string) reply {
 		s.mu.Unlock()
 		return fail("not_found", "no such id")
 	}
-	if op.locate != nil && err == nil && !tooBig {
-		if raw, ok := parseJSON(body); ok {
-			if o, ok := asObject(raw); ok && !op.locate(st, caller, o) {
-				s.mu.Unlock()
-				return fail("not_found", "no such deployment")
-			}
-		}
-	}
 	key := r.Header.Get("Idempotency-Key")
 	if len(key) < 1 || len(key) > maxKeyLength {
 		s.mu.Unlock()
@@ -254,7 +246,7 @@ func (s *server) mutate(r *http.Request, op *opDef, id string) reply {
 		}
 		return reply{status: e.status, body: e.resp, seq: seq}
 	}
-	status, resp := st.execute(op, id, parsed, day)
+	status, resp := st.execute(op, caller, id, parsed, day)
 	st.idem[ik] = &idemEntry{path: r.URL.Path, body: canon, status: status, resp: resp}
 	rec, _ := json.Marshal(walRec{caller, key, op.name, id, r.URL.Path, canon, status, resp})
 	seq := s.st.append(rec)
@@ -264,9 +256,12 @@ func (s *server) mutate(r *http.Request, op *opDef, id string) reply {
 
 // execute applies a checked request: the stale-time check, then the state. The highest accepted
 // day rises only with a 200 or 201.
-func (st *state) execute(op *opDef, id string, p any, day int) (int, []byte) {
+func (st *state) execute(op *opDef, caller, id string, p any, day int) (int, []byte) {
 	if day < st.high {
 		return failure("stale_time", "day is lower than the highest accepted day")
+	}
+	if op.visible != nil && !op.visible(st, caller, p) {
+		return failure("not_found", "no such deployment")
 	}
 	status, body := op.apply(st, id, p, day)
 	if (status == 200 || status == 201) && day > st.high {
@@ -283,7 +278,7 @@ func (st *state) replay(rec walRec) {
 			if raw, ok := parseJSON([]byte(rec.Body)); ok {
 				if o, ok := asObject(raw); ok {
 					if p, day, ok := op.parse(o); ok {
-						st.execute(op, rec.ID, p, day)
+						st.execute(op, rec.Caller, rec.ID, p, day)
 					}
 				}
 			}

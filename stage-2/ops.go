@@ -12,10 +12,11 @@ import (
 type opDef struct {
 	name   string
 	roles  []string
-	exists func(st *state, id string) bool               // path id check, nil when the path has no id
-	locate func(st *state, caller string, o object) bool // body id check (404), nil when none
-	parse  func(o object) (p any, day int, ok bool)
-	apply  func(st *state, id string, p any, day int) (int, []byte)
+	exists func(st *state, id string) bool // path id check, nil when the path has no id
+	// visible is a state check run after the stale-time check, for ids the body names (404)
+	visible func(st *state, caller string, p any) bool
+	parse   func(o object) (p any, day int, ok bool)
+	apply   func(st *state, id string, p any, day int) (int, []byte)
 }
 
 var errStatus = map[string]int{
@@ -524,17 +525,9 @@ type freezeBody struct {
 var freezeOp = &opDef{
 	name:  "freeze",
 	roles: []string{"team", "ops"},
-	// an unknown deployment, or another team's to a team, is 404
-	locate: func(st *state, caller string, o object) bool {
-		raw, ok := o["deployment_id"]
-		if !ok {
-			return true // missing: the body check answers 422
-		}
-		id, ok := asString(raw)
-		if !ok {
-			return true
-		}
-		team, found := st.w.TeamOf(id)
+	// an unknown deployment, or another team's to a team, is a state refusal: 404
+	visible: func(st *state, caller string, p any) bool {
+		team, found := st.w.TeamOf(p.(freezeBody).deployment)
 		return found && (kindOf(caller) != "team" || "team:"+team == caller)
 	},
 	parse: func(o object) (any, int, bool) {

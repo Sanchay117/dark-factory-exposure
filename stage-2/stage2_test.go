@@ -41,6 +41,21 @@ func TestEcosystemsYanksAndFreezes(t *testing.T) {
 	r.want(422, "validation_failed", "POST", "/freezes", "oo", "f6", `{"deployment_id":"d1","from":12,"until":11,"day":10}`)
 	r.want(201, `"freeze"`, "POST", "/freezes", "oo", "f7", `{"deployment_id":"d2","from":10,"until":10,"day":10}`)
 	r.want(409, "stale_time", "POST", "/freezes", "oo", "f8", `{"deployment_id":"d2","from":10,"until":10,"day":9}`)
+	// order: body shape (422), key repeat, stale_time (409), and only then 404 for the deployment
+	r.want(422, "validation_failed", "POST", "/freezes", "oo", "g1", `{"deployment_id":"zz","from":15,"until":14,"day":10}`)
+	r.want(422, "validation_failed", "POST", "/freezes", "oo", "g2", `{"deployment_id":7,"from":15,"until":16,"day":10}`)
+	r.want(422, "validation_failed", "POST", "/freezes", "tt2", "g3", `{"deployment_id":"d1","from":9,"until":16,"day":10}`)
+	r.want(409, "stale_time", "POST", "/freezes", "oo", "g4", `{"deployment_id":"zz","from":15,"until":16,"day":9}`)
+	r.want(409, "stale_time", "POST", "/freezes", "tt2", "g5", `{"deployment_id":"d1","from":15,"until":16,"day":9}`)
+	first := r.want(404, "not_found", "POST", "/freezes", "oo", "g6", `{"deployment_id":"zz","from":15,"until":16,"day":10}`)
+	if again := r.want(404, "not_found", "POST", "/freezes", "oo", "g6", `{"deployment_id":"zz","from":15,"until":16,"day":10}`); again != first {
+		t.Fatalf("refusal not replayed: %s vs %s", again, first)
+	}
+	r.want(409, "idempotency_key_reuse", "POST", "/freezes", "oo", "g6", `{"deployment_id":"d1","from":15,"until":16,"day":10}`)
+	// a refusal of the yank is a state refusal too: stale_time comes first
+	r.want(409, "stale_time", "POST", "/yanks", "ff", "g7", `{"ecosystem":"wren","package":"libz","version":"9.9.9","day":3}`)
+	r.want(409, "unknown_release", "POST", "/yanks", "ff", "g8", `{"ecosystem":"wren","package":"libz","version":"9.9.9","day":10}`)
+	r.want(422, "validation_failed", "POST", "/yanks", "ff", "g9", `{"ecosystem":"wren","package":"libz","version":"9.9","day":10}`)
 
 	r.want(422, "validation_failed", "GET", "/exposures?ecosystem=npm", "oo", "", "")
 	r.want(422, "validation_failed", "GET", "/exposures?ecosystem=", "oo", "", "")
