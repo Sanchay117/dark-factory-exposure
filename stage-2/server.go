@@ -17,15 +17,24 @@ const (
 )
 
 type server struct {
-	mu  sync.RWMutex
-	st  *store
-	cur *state
+	mu   sync.RWMutex
+	st   *store
+	cur  *state
+	page []byte // the dashboard
+	csp  string
+}
+
+func newServer(st *store, cur *state) *server {
+	page, csp := dashboardPage()
+	return &server{st: st, cur: cur, page: page, csp: csp}
 }
 
 type reply struct {
 	status int
 	body   []byte
 	seq    uint64 // the log position the answer depends on
+	ctype  string // Content-Type, JSON when empty
+	csp    string // Content-Security-Policy, for the dashboard
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +44,16 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rep.status, rep.body = failure("internal_error", "storage failure")
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
+	if rep.ctype != "" {
+		w.Header().Set("Content-Type", rep.ctype)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if rep.csp != "" {
+			w.Header().Set("Content-Security-Policy", rep.csp)
+		}
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+	}
 	w.WriteHeader(rep.status)
 	if rep.status != http.StatusNoContent {
 		_, _ = w.Write(rep.body)
@@ -59,6 +77,11 @@ func (s *server) route(r *http.Request) reply {
 			return methodNotAllowed()
 		}
 		return reply{status: 200, body: []byte(`{"status":"ok"}`)}
+	case "/dashboard", "/dashboard/":
+		if r.Method != http.MethodGet {
+			return methodNotAllowed()
+		}
+		return reply{status: 200, body: s.page, ctype: "text/html; charset=utf-8", csp: s.csp}
 	case "/_test/reset":
 		if r.Method != http.MethodPost {
 			return methodNotAllowed()
@@ -97,6 +120,10 @@ func (s *server) route(r *http.Request) reply {
 		return post(planOp, "")
 	case path == "/tokens":
 		return post(tokenOp, "")
+	case path == "/yanks":
+		return post(yankOp, "")
+	case path == "/freezes":
+		return post(freezeOp, "")
 	case path == "/exposures":
 		return get(s.getExposures, "")
 	case path == "/summary":
@@ -184,6 +211,14 @@ func (s *server) mutate(r *http.Request, op *opDef, id string) reply {
 	if op.exists != nil && !op.exists(st, id) {
 		s.mu.Unlock()
 		return fail("not_found", "no such id")
+	}
+	if op.locate != nil && err == nil && !tooBig {
+		if raw, ok := parseJSON(body); ok {
+			if o, ok := asObject(raw); ok && !op.locate(st, caller, o) {
+				s.mu.Unlock()
+				return fail("not_found", "no such deployment")
+			}
+		}
 	}
 	key := r.Header.Get("Idempotency-Key")
 	if len(key) < 1 || len(key) > maxKeyLength {
@@ -327,6 +362,13 @@ func (s *server) getExposures(r *http.Request, caller, _ string) reply {
 			return fail("not_found", "no such deployment")
 		}
 	}
+	eco := ""
+	if _, has := q["ecosystem"]; has {
+		eco = q.Get("ecosystem")
+		if !ecosystems[eco] {
+			return fail("validation_failed", "ecosystem must be plain, wren, heron or crane")
+		}
+	}
 	limit := 100
 	if _, has := q["limit"]; has {
 		n, err := strconv.Atoi(q.Get("limit"))
@@ -344,37 +386,14 @@ func (s *server) getExposures(r *http.Request, caller, _ string) reply {
 		after = &[2]string{parts[0], parts[1]}
 	}
 
-	out := make([]exposureW, 0, limit)
-	more := false
-	if k == "ops" || depFilter != "" {
-		list, hm := st.w.Exposures(st.high, depFilter, after, limit)
-		for _, e := range list {
-			out = append(out, toExposure(e))
-		}
-		more = hm
-	} else {
-		// a team without a filter: walk the global order, keeping its own deployments' rows
-		const page = 500
-		cursor := after
-		for done := false; !done; {
-			list, hm := st.w.Exposures(st.high, "", cursor, page)
-			for _, e := range list {
-				if team, found := st.w.TeamOf(e.DeploymentID); !found || "team:"+team != caller {
-					continue
-				}
-				if len(out) == limit {
-					more, done = true, true
-					break
-				}
-				out = append(out, toExposure(e))
-			}
-			if !hm || len(list) == 0 {
-				done = true
-			} else {
-				last := list[len(list)-1]
-				cursor = &[2]string{last.DeploymentID, last.AdvisoryID}
-			}
-		}
+	team := ""
+	if k == "team" {
+		team = strings.TrimPrefix(caller, "team:")
+	}
+	list, more := st.w.ExposuresFor(st.high, team, depFilter, eco, after, limit)
+	out := make([]exposureW, 0, len(list))
+	for _, e := range list {
+		out = append(out, toExposure(e))
 	}
 	return ok200(map[string]any{"exposures": out, "has_more": more})
 }

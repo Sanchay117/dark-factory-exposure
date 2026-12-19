@@ -12,7 +12,8 @@ import (
 type opDef struct {
 	name   string
 	roles  []string
-	exists func(st *state, id string) bool // path id check, nil when the path has no id
+	exists func(st *state, id string) bool               // path id check, nil when the path has no id
+	locate func(st *state, caller string, o object) bool // body id check (404), nil when none
 	parse  func(o object) (p any, day int, ok bool)
 	apply  func(st *state, id string, p any, day int) (int, []byte)
 }
@@ -25,6 +26,7 @@ var errStatus = map[string]int{
 	"already_exploited":     http.StatusConflict,
 	"unknown_release":       http.StatusConflict,
 	"already_planned":       http.StatusConflict,
+	"already_yanked":        http.StatusConflict,
 	"token_taken":           http.StatusConflict,
 	"stale_time":            http.StatusConflict,
 	"idempotency_key_reuse": http.StatusConflict,
@@ -54,7 +56,7 @@ func fromEngine(e *engine.Err) (int, []byte) { return failure(e.Code, e.Msg) }
 var ops = map[string]*opDef{}
 
 func init() {
-	for _, op := range []*opDef{releaseOp, advisoryOp, exploitedOp, scanOp, changeOp, tokenOp, planOp} {
+	for _, op := range []*opDef{releaseOp, advisoryOp, exploitedOp, scanOp, changeOp, tokenOp, planOp, yankOp, freezeOp} {
 		ops[op.name] = op
 	}
 }
@@ -68,6 +70,7 @@ type rangeW struct {
 
 type advisoryW struct {
 	AdvisoryID   string   `json:"advisory_id"`
+	Ecosystem    string   `json:"ecosystem"`
 	Package      string   `json:"package"`
 	Ranges       []rangeW `json:"ranges"`
 	Severity     int      `json:"severity"`
@@ -81,12 +84,13 @@ func toAdvisory(a engine.Advisory) advisoryW {
 	for _, r := range a.Ranges {
 		rs = append(rs, rangeW{r.Introduced, r.Fixed})
 	}
-	return advisoryW{a.AdvisoryID, a.Package, rs, a.Severity, a.Likelihood, a.PublishedDay, a.ExploitedDay}
+	return advisoryW{a.AdvisoryID, a.Ecosystem, a.Package, rs, a.Severity, a.Likelihood, a.PublishedDay, a.ExploitedDay}
 }
 
 type pkgW struct {
-	Package string `json:"package"`
-	Version string `json:"version"`
+	Ecosystem string `json:"ecosystem"`
+	Package   string `json:"package"`
+	Version   string `json:"version"`
 }
 
 type deploymentW struct {
@@ -101,7 +105,7 @@ type deploymentW struct {
 func toDeployment(d engine.Deployment) deploymentW {
 	pk := make([]pkgW, 0, len(d.Packages))
 	for _, p := range d.Packages {
-		pk = append(pk, pkgW{p.Package, p.Version})
+		pk = append(pk, pkgW{p.Ecosystem, p.Package, p.Version})
 	}
 	ws := d.Windows
 	if ws == nil {
@@ -113,6 +117,7 @@ func toDeployment(d engine.Deployment) deploymentW {
 type exposureW struct {
 	DeploymentID string `json:"deployment_id"`
 	AdvisoryID   string `json:"advisory_id"`
+	Ecosystem    string `json:"ecosystem"`
 	Package      string `json:"package"`
 	Version      string `json:"version"`
 	OpenedDay    int    `json:"opened_day"`
@@ -122,11 +127,12 @@ type exposureW struct {
 }
 
 func toExposure(e engine.Exposure) exposureW {
-	return exposureW{e.DeploymentID, e.AdvisoryID, e.Package, e.Version, e.OpenedDay, e.FixBy, e.Exploited, e.Overdue}
+	return exposureW{e.DeploymentID, e.AdvisoryID, e.Ecosystem, e.Package, e.Version, e.OpenedDay, e.FixBy, e.Exploited, e.Overdue}
 }
 
 type upgradeW struct {
 	DeploymentID string `json:"deployment_id"`
+	Ecosystem    string `json:"ecosystem"`
 	Package      string `json:"package"`
 	Version      string `json:"version"`
 }
@@ -139,34 +145,41 @@ type planW struct {
 
 // ---- releases ---------------------------------------------------------------------------
 
-type releaseReq struct{ pkg, version string }
+type releaseW struct {
+	Ecosystem string `json:"ecosystem"`
+	Package   string `json:"package"`
+	Version   string `json:"version"`
+	Day       int    `json:"day"`
+}
+
+type releaseReq struct{ eco, pkg, version string }
 
 var releaseOp = &opDef{
 	name:  "release",
 	roles: []string{"feed"},
 	parse: func(o object) (any, int, bool) {
-		if !o.onlyKeys([]string{"package", "version", "day"}) {
+		if !o.onlyKeys([]string{"package", "version", "day"}, "ecosystem") {
 			return nil, 0, false
 		}
+		eco, ok0 := o.ecosystem()
 		pkg, ok1 := o.pkg("package")
 		ver, ok2 := o.str("version")
 		day, ok3 := o.intIn("day", 0, maxDay)
-		if !ok1 || !ok2 || !ok3 {
+		if !ok0 || !ok1 || !ok2 || !ok3 {
 			return nil, 0, false
 		}
-		if _, ok := engine.ParseVersion(ver); !ok {
+		if _, ok := engine.ParseVersion(eco, ver); !ok {
 			return nil, 0, false
 		}
-		return releaseReq{pkg, ver}, day, true
+		return releaseReq{eco, pkg, ver}, day, true
 	},
 	apply: func(st *state, _ string, p any, day int) (int, []byte) {
 		r := p.(releaseReq)
-		rel, err := st.w.AddRelease(r.pkg, r.version, day)
+		rel, err := st.w.AddRelease(r.eco, r.pkg, r.version, day)
 		if err != nil {
 			return fromEngine(err)
 		}
-		return 201, marshal(map[string]any{"release": map[string]any{
-			"package": rel.Package, "version": rel.Version, "day": rel.Day}})
+		return 201, marshal(map[string]any{"release": releaseW{rel.Ecosystem, rel.Package, rel.Version, rel.Day}})
 	},
 }
 
@@ -176,15 +189,16 @@ var advisoryOp = &opDef{
 	name:  "advisory",
 	roles: []string{"feed"},
 	parse: func(o object) (any, int, bool) {
-		if !o.onlyKeys([]string{"advisory_id", "package", "ranges", "severity", "likelihood", "day"}) {
+		if !o.onlyKeys([]string{"advisory_id", "package", "ranges", "severity", "likelihood", "day"}, "ecosystem") {
 			return nil, 0, false
 		}
+		eco, ok0 := o.ecosystem()
 		id, ok1 := o.id("advisory_id")
 		pkg, ok2 := o.pkg("package")
 		sev, ok3 := o.intIn("severity", 0, 100)
 		lik, ok4 := o.intIn("likelihood", 0, 1000)
 		day, ok5 := o.intIn("day", 0, maxDay)
-		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
+		if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 			return nil, 0, false
 		}
 		arr, ok := asArray(o["ranges"])
@@ -197,17 +211,17 @@ var advisoryOp = &opDef{
 			if !ok || !ro.onlyKeys([]string{"introduced", "fixed"}) {
 				return nil, 0, false
 			}
-			intro, ok1 := nullableVersion(ro["introduced"])
-			fixed, ok2 := nullableVersion(ro["fixed"])
+			intro, ok1 := nullableVersion(eco, ro["introduced"])
+			fixed, ok2 := nullableVersion(eco, ro["fixed"])
 			if !ok1 || !ok2 {
 				return nil, 0, false
 			}
-			if _, ok := engine.ParseRange(intro, fixed); !ok {
+			if _, ok := engine.ParseRange(eco, intro, fixed); !ok {
 				return nil, 0, false
 			}
 			ranges = append(ranges, engine.RangeWire{Introduced: intro, Fixed: fixed})
 		}
-		return engine.Advisory{AdvisoryID: id, Package: pkg, Ranges: ranges, Severity: sev,
+		return engine.Advisory{AdvisoryID: id, Ecosystem: eco, Package: pkg, Ranges: ranges, Severity: sev,
 			Likelihood: lik, PublishedDay: day}, day, true
 	},
 	apply: func(st *state, _ string, p any, day int) (int, []byte) {
@@ -219,7 +233,7 @@ var advisoryOp = &opDef{
 	},
 }
 
-func nullableVersion(raw json.RawMessage) (*string, bool) {
+func nullableVersion(eco string, raw json.RawMessage) (*string, bool) {
 	if isNull(raw) {
 		return nil, true
 	}
@@ -227,7 +241,7 @@ func nullableVersion(raw json.RawMessage) (*string, bool) {
 	if !ok {
 		return nil, false
 	}
-	if _, ok := engine.ParseVersion(s); !ok {
+	if _, ok := engine.ParseVersion(eco, s); !ok {
 		return nil, false
 	}
 	return &s, true
@@ -280,19 +294,20 @@ var scanOp = &opDef{
 		pkgs := make([]engine.PkgVer, 0, len(arr))
 		for _, raw := range arr {
 			po, ok := asObject(raw)
-			if !ok || !po.onlyKeys([]string{"package", "version"}) {
+			if !ok || !po.onlyKeys([]string{"package", "version"}, "ecosystem") {
 				return nil, 0, false
 			}
+			eco, ok0 := po.ecosystem()
 			name, ok1 := po.pkg("package")
 			ver, ok2 := po.str("version")
-			if !ok1 || !ok2 || seen[name] {
+			if !ok0 || !ok1 || !ok2 || seen[eco+"/"+name] {
 				return nil, 0, false
 			}
-			if _, ok := engine.ParseVersion(ver); !ok {
+			if _, ok := engine.ParseVersion(eco, ver); !ok {
 				return nil, 0, false
 			}
-			seen[name] = true
-			pkgs = append(pkgs, engine.PkgVer{Package: name, Version: ver})
+			seen[eco+"/"+name] = true
+			pkgs = append(pkgs, engine.PkgVer{Ecosystem: eco, Package: name, Version: ver})
 		}
 		return pkgs, day, true
 	},
@@ -454,8 +469,93 @@ var planOp = &opDef{
 		}
 		ups := make([]upgradeW, 0, len(plan.Upgrades))
 		for _, u := range plan.Upgrades {
-			ups = append(ups, upgradeW{u.DeploymentID, u.Package, u.Version})
+			ups = append(ups, upgradeW{u.DeploymentID, u.Ecosystem, u.Package, u.Version})
 		}
 		return 201, marshal(map[string]any{"plan": planW{plan.Day, plan.Slots, ups}})
+	},
+}
+
+// ---- yanks ------------------------------------------------------------------------------
+
+var yankOp = &opDef{
+	name:  "yank",
+	roles: []string{"feed"},
+	parse: func(o object) (any, int, bool) {
+		if !o.onlyKeys([]string{"package", "version", "day"}, "ecosystem") {
+			return nil, 0, false
+		}
+		eco, ok0 := o.ecosystem()
+		pkg, ok1 := o.pkg("package")
+		ver, ok2 := o.str("version")
+		day, ok3 := o.intIn("day", 0, maxDay)
+		if !ok0 || !ok1 || !ok2 || !ok3 {
+			return nil, 0, false
+		}
+		if _, ok := engine.ParseVersion(eco, ver); !ok {
+			return nil, 0, false
+		}
+		return releaseReq{eco, pkg, ver}, day, true
+	},
+	apply: func(st *state, _ string, p any, day int) (int, []byte) {
+		r := p.(releaseReq)
+		rel, err := st.w.AddYank(r.eco, r.pkg, r.version, day)
+		if err != nil {
+			return fromEngine(err)
+		}
+		// the answer names the release as it was released, on the day of the yank
+		return 200, marshal(map[string]any{"yank": releaseW{rel.Ecosystem, rel.Package, rel.Version, day}})
+	},
+}
+
+// ---- freezes ----------------------------------------------------------------------------
+
+type freezeW struct {
+	DeploymentID string `json:"deployment_id"`
+	From         int    `json:"from"`
+	Until        int    `json:"until"`
+	Day          int    `json:"day"`
+}
+
+type freezeBody struct {
+	deployment  string
+	from, until int
+}
+
+var freezeOp = &opDef{
+	name:  "freeze",
+	roles: []string{"team", "ops"},
+	// an unknown deployment, or another team's to a team, is 404
+	locate: func(st *state, caller string, o object) bool {
+		raw, ok := o["deployment_id"]
+		if !ok {
+			return true // missing: the body check answers 422
+		}
+		id, ok := asString(raw)
+		if !ok {
+			return true
+		}
+		team, found := st.w.TeamOf(id)
+		return found && (kindOf(caller) != "team" || "team:"+team == caller)
+	},
+	parse: func(o object) (any, int, bool) {
+		if !o.onlyKeys([]string{"deployment_id", "from", "until", "day"}) {
+			return nil, 0, false
+		}
+		id, ok0 := o.id("deployment_id")
+		day, ok1 := o.intIn("day", 0, maxDay)
+		from, ok2 := o.intIn("from", 0, maxDay)
+		until, ok3 := o.intIn("until", 0, maxDay)
+		if !ok0 || !ok1 || !ok2 || !ok3 || from < day || until < from {
+			return nil, 0, false
+		}
+		return freezeBody{id, from, until}, day, true
+	},
+	apply: func(st *state, _ string, p any, day int) (int, []byte) {
+		f := p.(freezeBody)
+		fr, err := st.w.AddFreeze(f.deployment, f.from, f.until, day)
+		if err != nil {
+			return fromEngine(err)
+		}
+		return 201, marshal(map[string]any{"freeze": freezeW{fr.DeploymentID, fr.From, fr.Until, day}})
 	},
 }

@@ -134,6 +134,22 @@ func (o object) id(key string) (string, bool) {
 	return s, true
 }
 
+var ecosystems = map[string]bool{"plain": true, "wren": true, "heron": true, "crane": true}
+
+// ecosystem reads the optional "ecosystem" field: absent means plain, anything else must be one
+// of the four ecosystems.
+func (o object) ecosystem() (string, bool) {
+	raw, ok := o["ecosystem"]
+	if !ok {
+		return "plain", true
+	}
+	s, ok := asString(raw)
+	if !ok || !ecosystems[s] {
+		return "", false
+	}
+	return s, true
+}
+
 func (o object) pkg(key string) (string, bool) {
 	s, ok := o.str(key)
 	if !ok || !packagePattern.MatchString(s) {

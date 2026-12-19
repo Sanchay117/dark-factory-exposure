@@ -42,7 +42,7 @@ func boot(t *testing.T, dir string) *rig {
 		cur.replay(rec)
 	}
 	st.start()
-	return &rig{t: t, dir: dir, st: st, srv: httptest.NewServer(&server{st: st, cur: cur})}
+	return &rig{t: t, dir: dir, st: st, srv: httptest.NewServer(newServer(st, cur))}
 }
 
 func (r *rig) call(method, path, token, key, body string) (int, string) {
@@ -140,7 +140,7 @@ func TestRestartAndTransfer(t *testing.T) {
 	r.want(201, "", "POST", "/advisories", "ff", "a1",
 		`{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.3.0"}],"severity":95,"likelihood":5,"day":3}`)
 	r.want(200, `"fix_by":10`, "GET", "/exposures", "tt1", "", "")
-	r.want(201, `"upgrades":[{"deployment_id":"d1","package":"libz","version":"1.3.0"}]`, "POST", "/plans", "oo", "p1", `{"day":7,"slots":3}`)
+	r.want(201, `"upgrades":[{"deployment_id":"d1","ecosystem":"plain","package":"libz","version":"1.3.0"}]`, "POST", "/plans", "oo", "p1", `{"day":7,"slots":3}`)
 	r.want(409, "already_planned", "POST", "/plans", "oo", "p2", `{"day":7,"slots":3}`)
 	exported := r.want(200, `"format"`, "GET", "/_test/export", "", "", "")
 	r.srv.Close()

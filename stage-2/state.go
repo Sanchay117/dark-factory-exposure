@@ -11,8 +11,11 @@ import (
 )
 
 const (
-	stateFormat  = "exposure-state"
-	stateVersion = 1
+	stateFormat = "exposure-state"
+	// stateVersion is the version this service writes. Version 1 documents, written by the
+	// stage-1 service, are still accepted: every package in them is in the plain ecosystem.
+	stateVersion       = 2
+	legacyStateVersion = 1
 )
 
 // state is everything the service knows: the engine's domain state plus the access table, the
@@ -209,7 +212,7 @@ func loadState(b []byte) (*state, error) {
 	if _, err := dec.Token(); err == nil {
 		return nil, errBadState
 	}
-	if doc.Format != stateFormat || doc.Version != stateVersion || doc.Day == nil || *doc.Day < 0 || *doc.Day > maxDay ||
+	if doc.Format != stateFormat || (doc.Version != stateVersion && doc.Version != legacyStateVersion) || doc.Day == nil || *doc.Day < 0 || *doc.Day > maxDay ||
 		len(doc.Engine) == 0 || doc.Tokens == nil || doc.Held == nil || doc.Idem == nil {
 		return nil, errBadState
 	}

@@ -51,7 +51,7 @@ func main() {
 	}
 	st.start()
 
-	srv := &server{st: st, cur: cur}
+	srv := newServer(st, cur)
 	ln, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", port))
 	if err != nil {
 		log.Fatalf("listen: %v", err)
