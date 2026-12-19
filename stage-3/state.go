@@ -12,10 +12,11 @@ import (
 
 const (
 	stateFormat = "exposure-state"
-	// stateVersion is the version this service writes. Version 1 documents, written by the
-	// stage-1 service, are still accepted: every package in them is in the plain ecosystem.
-	stateVersion       = 2
-	legacyStateVersion = 1
+	// stateVersion is the version this service writes. Documents of versions 1 (stage 1) and 2
+	// (stage 2) are still accepted: they carry no history, so reads of the past start at their
+	// highest day.
+	stateVersion    = 3
+	minStateVersion = 1
 )
 
 // state is everything the service knows: the engine's domain state plus the access table, the
@@ -212,7 +213,7 @@ func loadState(b []byte) (*state, error) {
 	if _, err := dec.Token(); err == nil {
 		return nil, errBadState
 	}
-	if doc.Format != stateFormat || (doc.Version != stateVersion && doc.Version != legacyStateVersion) || doc.Day == nil || *doc.Day < 0 || *doc.Day > maxDay ||
+	if doc.Format != stateFormat || doc.Version < minStateVersion || doc.Version > stateVersion || doc.Day == nil || *doc.Day < 0 || *doc.Day > maxDay ||
 		len(doc.Engine) == 0 || doc.Tokens == nil || doc.Held == nil || doc.Idem == nil {
 		return nil, errBadState
 	}
@@ -230,6 +231,9 @@ func loadState(b []byte) (*state, error) {
 	}
 	if err := st.w.Import(doc.Engine); err != nil {
 		return nil, errBadState
+	}
+	if doc.Version < stateVersion {
+		st.w.SetHistoryFloor(*doc.Day)
 	}
 	// the engine's deployments must be the reset's
 	if !isNull(doc.Reset) {

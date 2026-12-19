@@ -1,4 +1,4 @@
-# Exposure service, stage 2
+# Exposure service, stage 3
 
 Go (standard library only). The image is built with network access and runs with none.
 
@@ -7,7 +7,7 @@ Go (standard library only). The image is built with network access and runs with
 From this directory:
 
 ```sh
-docker build -t exposure-s2 . && docker run --rm -p 8080:8080 -e PORT=8080 exposure-s2
+docker build -t exposure-s3 . && docker run --rm -p 8080:8080 -e PORT=8080 exposure-s3
 ```
 
 Check it: `curl -s localhost:8080/health` returns `200`.
@@ -17,7 +17,7 @@ Check it: `curl -s localhost:8080/health` returns `200`.
   image). The container's own disk is enough: stop and start the same container (or
   `docker kill -s KILL <name>` then `docker start <name>`) and every accepted response still
   holds. To keep state across containers as well, mount a volume:
-  `docker run -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-s2`.
+  `docker run -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-s3`.
 
 ## Dashboard
 
@@ -26,11 +26,17 @@ Check it: `curl -s localhost:8080/health` returns `200`.
 self-contained document served by the service: inline CSS and JS, nothing loaded from any other
 host, and the token is kept only in the page's memory.
 
-## Upgrading from stage 1
+## Reading the past
 
-`POST /_test/import` accepts a document exported by the stage-1 service as well as one exported
-by this service. Every package in a stage-1 document is placed in the `plain` ecosystem, and
-responses completed before the export are replayed exactly as they were sent.
+`GET /exposures`, `GET /summary` and `GET /deployments/{id}` accept `as_of=<day>` and answer as
+the fleet stood at the end of that day. The service keeps that history in its durable state.
+
+## Upgrading from an earlier stage
+
+`POST /_test/import` accepts a document exported by the stage-1 or stage-2 service as well as one
+exported by this service. Stage-1 packages are placed in the `plain` ecosystem, releases in older
+documents require nothing, and responses completed before the export are replayed exactly as
+they were sent. An earlier document has no history, so `as_of` must be at least its highest day.
 
 ## Durability
 

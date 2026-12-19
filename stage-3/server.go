@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -314,11 +315,34 @@ func (s *server) getDeployment(r *http.Request, caller, id string) reply {
 	if !found || (kindOf(caller) == "team" && "team:"+team != caller) {
 		return fail("not_found", "no such deployment")
 	}
-	d, err := st.w.GetDeployment(id)
+	asOf, refusal := st.asOfParam(r.URL.Query())
+	if refusal != nil {
+		return *refusal
+	}
+	d, err := st.w.GetDeployment(id, st.high, asOf)
 	if err != nil {
 		return fail(err.Code, err.Msg)
 	}
 	return ok200(map[string]any{"deployment": toDeployment(d)})
+}
+
+// asOfParam reads the optional as_of query parameter: an integer from the history floor to the
+// highest accepted day, else 422.
+func (st *state) asOfParam(q url.Values) (*int, *reply) {
+	if _, has := q["as_of"]; !has {
+		return nil, nil
+	}
+	raw := q.Get("as_of")
+	n, err := strconv.Atoi(raw)
+	if err != nil || !intPattern.MatchString(raw) || len(raw) > 17 {
+		rep := fail("validation_failed", "as_of must be a day")
+		return nil, &rep
+	}
+	if e := st.w.CheckAsOf(st.high, n); e != nil {
+		rep := fail(e.Code, e.Msg)
+		return nil, &rep
+	}
+	return &n, nil
 }
 
 func (s *server) getAdvisory(r *http.Request, caller, id string) reply {
@@ -337,8 +361,19 @@ func (s *server) getSummary(r *http.Request, caller, _ string) reply {
 		return fail("forbidden", "token is not allowed to make this call")
 	}
 	st := s.cur
-	sum := st.w.Summary(st.high)
-	return ok200(map[string]any{"day": st.high, "open_exposures": sum.OpenExposures,
+	asOf, refusal := st.asOfParam(r.URL.Query())
+	if refusal != nil {
+		return *refusal
+	}
+	sum, err := st.w.Summary(st.high, asOf)
+	if err != nil {
+		return fail(err.Code, err.Msg)
+	}
+	day := st.high
+	if asOf != nil {
+		day = *asOf
+	}
+	return ok200(map[string]any{"day": day, "open_exposures": sum.OpenExposures,
 		"overdue": sum.Overdue, "exploited_open": sum.ExploitedOpen, "risk": sum.Risk})
 }
 
@@ -381,11 +416,18 @@ func (s *server) getExposures(r *http.Request, caller, _ string) reply {
 		after = &[2]string{parts[0], parts[1]}
 	}
 
+	asOf, refusal := st.asOfParam(q)
+	if refusal != nil {
+		return *refusal
+	}
 	team := ""
 	if k == "team" {
 		team = strings.TrimPrefix(caller, "team:")
 	}
-	list, more := st.w.ExposuresFor(st.high, team, depFilter, eco, after, limit)
+	list, more, err := st.w.ExposuresFor(st.high, asOf, team, depFilter, eco, after, limit)
+	if err != nil {
+		return fail(err.Code, err.Msg)
+	}
 	out := make([]exposureW, 0, len(list))
 	for _, e := range list {
 		out = append(out, toExposure(e))

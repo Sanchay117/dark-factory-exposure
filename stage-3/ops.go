@@ -116,19 +116,24 @@ func toDeployment(d engine.Deployment) deploymentW {
 }
 
 type exposureW struct {
-	DeploymentID string `json:"deployment_id"`
-	AdvisoryID   string `json:"advisory_id"`
-	Ecosystem    string `json:"ecosystem"`
-	Package      string `json:"package"`
-	Version      string `json:"version"`
-	OpenedDay    int    `json:"opened_day"`
-	FixBy        int    `json:"fix_by"`
-	Exploited    bool   `json:"exploited"`
-	Overdue      bool   `json:"overdue"`
+	DeploymentID string   `json:"deployment_id"`
+	AdvisoryID   string   `json:"advisory_id"`
+	Ecosystem    string   `json:"ecosystem"`
+	Package      string   `json:"package"`
+	Version      string   `json:"version"`
+	OpenedDay    int      `json:"opened_day"`
+	FixBy        int      `json:"fix_by"`
+	Exploited    bool     `json:"exploited"`
+	Overdue      bool     `json:"overdue"`
+	Via          []string `json:"via"`
 }
 
 func toExposure(e engine.Exposure) exposureW {
-	return exposureW{e.DeploymentID, e.AdvisoryID, e.Ecosystem, e.Package, e.Version, e.OpenedDay, e.FixBy, e.Exploited, e.Overdue}
+	via := e.Via
+	if via == nil {
+		via = []string{}
+	}
+	return exposureW{e.DeploymentID, e.AdvisoryID, e.Ecosystem, e.Package, e.Version, e.OpenedDay, e.FixBy, e.Exploited, e.Overdue, via}
 }
 
 type upgradeW struct {
@@ -153,13 +158,73 @@ type releaseW struct {
 	Day       int    `json:"day"`
 }
 
-type releaseReq struct{ eco, pkg, version string }
+type releaseReq struct {
+	eco, pkg, version string
+	requires          []engine.Requirement
+}
+
+type requireW struct {
+	Package string `json:"package"`
+	Range   rangeW `json:"range"`
+}
+
+type releaseRecW struct {
+	Ecosystem string     `json:"ecosystem"`
+	Package   string     `json:"package"`
+	Version   string     `json:"version"`
+	Day       int        `json:"day"`
+	Requires  []requireW `json:"requires"`
+}
+
+func toReleaseRec(r engine.Release) releaseRecW {
+	rs := make([]requireW, 0, len(r.Requires))
+	for _, q := range r.Requires {
+		rs = append(rs, requireW{q.Package, rangeW{q.Range.Introduced, q.Range.Fixed}})
+	}
+	return releaseRecW{r.Ecosystem, r.Package, r.Version, r.Day, rs}
+}
+
+// parseRequires checks a release's "requires": at most 10 requirements, each exactly a package
+// of the release's ecosystem (not its own, at most once) and a range of that ecosystem's versions.
+func parseRequires(eco, own string, raw json.RawMessage) ([]engine.Requirement, bool) {
+	arr, ok := asArray(raw)
+	if !ok || len(arr) > 10 {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(arr))
+	out := make([]engine.Requirement, 0, len(arr))
+	for _, item := range arr {
+		ro, ok := asObject(item)
+		if !ok || !ro.onlyKeys([]string{"package", "range"}) {
+			return nil, false
+		}
+		name, ok := ro.pkg("package")
+		if !ok || name == own || seen[name] {
+			return nil, false
+		}
+		seen[name] = true
+		rg, ok := asObject(ro["range"])
+		if !ok || !rg.onlyKeys([]string{"introduced", "fixed"}) {
+			return nil, false
+		}
+		intro, ok1 := nullableVersion(eco, rg["introduced"])
+		fixed, ok2 := nullableVersion(eco, rg["fixed"])
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		if _, ok := engine.ParseRange(eco, intro, fixed); !ok {
+			return nil, false
+		}
+		out = append(out, engine.Requirement{Package: name, Range: engine.RangeWire{Introduced: intro, Fixed: fixed}})
+	}
+	return out, true
+}
 
 var releaseOp = &opDef{
 	name:  "release",
 	roles: []string{"feed"},
 	parse: func(o object) (any, int, bool) {
-		if !o.onlyKeys([]string{"package", "version", "day"}, "ecosystem") {
+		if !o.onlyKeys([]string{"package", "version", "day"}, "ecosystem", "requires") {
 			return nil, 0, false
 		}
 		eco, ok0 := o.ecosystem()
@@ -172,15 +237,22 @@ var releaseOp = &opDef{
 		if _, ok := engine.ParseVersion(eco, ver); !ok {
 			return nil, 0, false
 		}
-		return releaseReq{eco, pkg, ver}, day, true
+		var requires []engine.Requirement
+		if raw, has := o["requires"]; has {
+			var ok bool
+			if requires, ok = parseRequires(eco, pkg, raw); !ok {
+				return nil, 0, false
+			}
+		}
+		return releaseReq{eco: eco, pkg: pkg, version: ver, requires: requires}, day, true
 	},
 	apply: func(st *state, _ string, p any, day int) (int, []byte) {
 		r := p.(releaseReq)
-		rel, err := st.w.AddRelease(r.eco, r.pkg, r.version, day)
+		rel, err := st.w.AddRelease(r.eco, r.pkg, r.version, day, r.requires)
 		if err != nil {
 			return fromEngine(err)
 		}
-		return 201, marshal(map[string]any{"release": releaseW{rel.Ecosystem, rel.Package, rel.Version, rel.Day}})
+		return 201, marshal(map[string]any{"release": toReleaseRec(rel)})
 	},
 }
 
@@ -495,7 +567,7 @@ var yankOp = &opDef{
 		if _, ok := engine.ParseVersion(eco, ver); !ok {
 			return nil, 0, false
 		}
-		return releaseReq{eco, pkg, ver}, day, true
+		return releaseReq{eco: eco, pkg: pkg, version: ver}, day, true
 	},
 	apply: func(st *state, _ string, p any, day int) (int, []byte) {
 		r := p.(releaseReq)
