@@ -1,0 +1,442 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+
+	"exposure/engine"
+)
+
+const (
+	maxBody      = 32 << 20
+	maxKeyLength = 200
+)
+
+type server struct {
+	mu  sync.RWMutex
+	st  *store
+	cur *state
+}
+
+type reply struct {
+	status int
+	body   []byte
+	seq    uint64 // the log position the answer depends on
+}
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rep := s.route(r)
+	if rep.seq > 0 {
+		if err := s.st.wait(rep.seq); err != nil {
+			rep.status, rep.body = failure("internal_error", "storage failure")
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(rep.status)
+	if rep.status != http.StatusNoContent {
+		_, _ = w.Write(rep.body)
+	}
+}
+
+func fail(code, msg string) reply {
+	status, body := failure(code, msg)
+	return reply{status: status, body: body}
+}
+
+func methodNotAllowed() reply {
+	return reply{status: http.StatusMethodNotAllowed, body: marshal(errBody{errDetail{"method_not_allowed", "method not allowed"}})}
+}
+
+func (s *server) route(r *http.Request) reply {
+	path := r.URL.Path
+	switch path {
+	case "/health":
+		if r.Method != http.MethodGet {
+			return methodNotAllowed()
+		}
+		return reply{status: 200, body: []byte(`{"status":"ok"}`)}
+	case "/_test/reset":
+		if r.Method != http.MethodPost {
+			return methodNotAllowed()
+		}
+		return s.testReset(r)
+	case "/_test/import":
+		if r.Method != http.MethodPost {
+			return methodNotAllowed()
+		}
+		return s.testImport(r)
+	case "/_test/export":
+		if r.Method != http.MethodGet {
+			return methodNotAllowed()
+		}
+		return s.testExport()
+	}
+	seg := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	post := func(op *opDef, id string) reply {
+		if r.Method != http.MethodPost {
+			return methodNotAllowed()
+		}
+		return s.mutate(r, op, id)
+	}
+	get := func(f func(*http.Request, string, string) reply, id string) reply {
+		if r.Method != http.MethodGet {
+			return methodNotAllowed()
+		}
+		return s.read(r, f, id)
+	}
+	switch {
+	case path == "/releases":
+		return post(releaseOp, "")
+	case path == "/advisories":
+		return post(advisoryOp, "")
+	case path == "/plans":
+		return post(planOp, "")
+	case path == "/tokens":
+		return post(tokenOp, "")
+	case path == "/exposures":
+		return get(s.getExposures, "")
+	case path == "/summary":
+		return get(s.getSummary, "")
+	case len(seg) == 2 && seg[0] == "advisories" && seg[1] != "":
+		return get(s.getAdvisory, seg[1])
+	case len(seg) == 3 && seg[0] == "advisories" && seg[2] == "exploited" && seg[1] != "":
+		return post(exploitedOp, seg[1])
+	case len(seg) == 2 && seg[0] == "deployments" && seg[1] != "":
+		return get(s.getDeployment, seg[1])
+	case len(seg) == 3 && seg[0] == "deployments" && seg[2] == "scans" && seg[1] != "":
+		return post(scanOp, seg[1])
+	case len(seg) == 3 && seg[0] == "deployments" && seg[2] == "changes" && seg[1] != "":
+		return post(changeOp, seg[1])
+	}
+	return fail("not_found", "no such endpoint")
+}
+
+// ---- access -----------------------------------------------------------------------------
+
+func bearer(r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	if len(h) < 8 || !strings.EqualFold(h[:7], "bearer ") {
+		return "", false
+	}
+	tok := strings.TrimSpace(h[7:])
+	return tok, tok != ""
+}
+
+// authenticate returns the caller holding the request's token.
+func (st *state) authenticate(r *http.Request) (string, bool) {
+	tok, ok := bearer(r)
+	if !ok {
+		return "", false
+	}
+	caller, ok := st.byToken[tok]
+	return caller, ok
+}
+
+func kindOf(caller string) string {
+	if i := strings.IndexByte(caller, ':'); i >= 0 {
+		return caller[:i]
+	}
+	return caller
+}
+
+func allowed(roles []string, caller string) bool {
+	k := kindOf(caller)
+	for _, r := range roles {
+		if r == k {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- state-changing requests --------------------------------------------------------------
+
+type walRec struct {
+	Caller string          `json:"c"`
+	Key    string          `json:"k"`
+	Op     string          `json:"o"`
+	ID     string          `json:"i,omitempty"`
+	Path   string          `json:"p"`
+	Body   string          `json:"b"`
+	Status int             `json:"s"`
+	Resp   json.RawMessage `json:"r"`
+}
+
+func (s *server) mutate(r *http.Request, op *opDef, id string) reply {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	tooBig := len(body) > maxBody
+
+	s.mu.Lock()
+	st := s.cur
+	caller, ok := st.authenticate(r)
+	if !ok {
+		s.mu.Unlock()
+		return fail("unauthenticated", "missing or unknown token")
+	}
+	if !allowed(op.roles, caller) {
+		s.mu.Unlock()
+		return fail("forbidden", "token is not allowed to make this call")
+	}
+	if op.exists != nil && !op.exists(st, id) {
+		s.mu.Unlock()
+		return fail("not_found", "no such id")
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if len(key) < 1 || len(key) > maxKeyLength {
+		s.mu.Unlock()
+		return fail("validation_failed", "Idempotency-Key header must be 1 to 200 characters")
+	}
+	var parsed any
+	var day int
+	var canon string
+	valid := err == nil && !tooBig
+	if valid {
+		var raw json.RawMessage
+		var o object
+		if raw, valid = parseJSON(body); valid {
+			if o, valid = asObject(raw); valid {
+				parsed, day, valid = op.parse(o)
+				canon = canonical(raw)
+			}
+		}
+	}
+	if !valid {
+		s.mu.Unlock()
+		return fail("validation_failed", "invalid request body")
+	}
+	ik := idemKey{caller, key}
+	if e, seen := st.idem[ik]; seen {
+		seq := s.st.position()
+		s.mu.Unlock()
+		if e.path != r.URL.Path || e.body != canon {
+			rep := fail("idempotency_key_reuse", "key was used for a different request")
+			rep.seq = seq
+			return rep
+		}
+		return reply{status: e.status, body: e.resp, seq: seq}
+	}
+	status, resp := st.execute(op, id, parsed, day)
+	st.idem[ik] = &idemEntry{path: r.URL.Path, body: canon, status: status, resp: resp}
+	rec, _ := json.Marshal(walRec{caller, key, op.name, id, r.URL.Path, canon, status, resp})
+	seq := s.st.append(rec)
+	s.mu.Unlock()
+	return reply{status: status, body: resp, seq: seq}
+}
+
+// execute applies a checked request: the stale-time check, then the state. The highest accepted
+// day rises only with a 200 or 201.
+func (st *state) execute(op *opDef, id string, p any, day int) (int, []byte) {
+	if day < st.high {
+		return failure("stale_time", "day is lower than the highest accepted day")
+	}
+	status, body := op.apply(st, id, p, day)
+	if (status == 200 || status == 201) && day > st.high {
+		st.high = day
+	}
+	return status, body
+}
+
+// replay re-applies a logged request at boot. Refusals changed nothing and only matter as
+// idempotency entries.
+func (st *state) replay(rec walRec) {
+	if rec.Status == 200 || rec.Status == 201 {
+		if op := ops[rec.Op]; op != nil {
+			if raw, ok := parseJSON([]byte(rec.Body)); ok {
+				if o, ok := asObject(raw); ok {
+					if p, day, ok := op.parse(o); ok {
+						st.execute(op, rec.ID, p, day)
+					}
+				}
+			}
+		}
+	}
+	st.idem[idemKey{rec.Caller, rec.Key}] = &idemEntry{path: rec.Path, body: rec.Body, status: rec.Status, resp: []byte(rec.Resp)}
+}
+
+// ---- reads ------------------------------------------------------------------------------
+
+func (s *server) read(r *http.Request, f func(*http.Request, string, string) reply, id string) reply {
+	s.mu.RLock()
+	st := s.cur
+	caller, ok := st.authenticate(r)
+	if !ok {
+		s.mu.RUnlock()
+		return fail("unauthenticated", "missing or unknown token")
+	}
+	rep := f(r, caller, id)
+	rep.seq = s.st.position()
+	s.mu.RUnlock()
+	return rep
+}
+
+func ok200(v any) reply { return reply{status: 200, body: marshal(v)} }
+
+func (s *server) getDeployment(r *http.Request, caller, id string) reply {
+	st := s.cur
+	if k := kindOf(caller); k != "team" && k != "ops" {
+		return fail("forbidden", "token is not allowed to make this call")
+	}
+	team, found := st.w.TeamOf(id)
+	if !found || (kindOf(caller) == "team" && "team:"+team != caller) {
+		return fail("not_found", "no such deployment")
+	}
+	d, err := st.w.GetDeployment(id)
+	if err != nil {
+		return fail(err.Code, err.Msg)
+	}
+	return ok200(map[string]any{"deployment": toDeployment(d)})
+}
+
+func (s *server) getAdvisory(r *http.Request, caller, id string) reply {
+	if kindOf(caller) != "ops" {
+		return fail("forbidden", "token is not allowed to make this call")
+	}
+	a, err := s.cur.w.GetAdvisory(id)
+	if err != nil {
+		return fail(err.Code, err.Msg)
+	}
+	return ok200(map[string]any{"advisory": toAdvisory(a)})
+}
+
+func (s *server) getSummary(r *http.Request, caller, _ string) reply {
+	if kindOf(caller) != "ops" {
+		return fail("forbidden", "token is not allowed to make this call")
+	}
+	st := s.cur
+	sum := st.w.Summary(st.high)
+	return ok200(map[string]any{"day": st.high, "open_exposures": sum.OpenExposures,
+		"overdue": sum.Overdue, "exploited_open": sum.ExploitedOpen, "risk": sum.Risk})
+}
+
+func (s *server) getExposures(r *http.Request, caller, _ string) reply {
+	st := s.cur
+	k := kindOf(caller)
+	if k != "team" && k != "ops" {
+		return fail("forbidden", "token is not allowed to make this call")
+	}
+	q := r.URL.Query()
+	depFilter := ""
+	if _, has := q["deployment_id"]; has {
+		depFilter = q.Get("deployment_id")
+		team, found := st.w.TeamOf(depFilter)
+		if !found || (k == "team" && "team:"+team != caller) {
+			return fail("not_found", "no such deployment")
+		}
+	}
+	limit := 100
+	if _, has := q["limit"]; has {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 || n > 500 || !intPattern.MatchString(q.Get("limit")) {
+			return fail("validation_failed", "limit must be an integer from 1 to 500")
+		}
+		limit = n
+	}
+	var after *[2]string
+	if _, has := q["after"]; has {
+		parts := strings.Split(q.Get("after"), "/")
+		if len(parts) != 2 || !idPattern.MatchString(parts[0]) || !idPattern.MatchString(parts[1]) {
+			return fail("validation_failed", "after must be <deployment_id>/<advisory_id>")
+		}
+		after = &[2]string{parts[0], parts[1]}
+	}
+
+	out := make([]exposureW, 0, limit)
+	more := false
+	if k == "ops" || depFilter != "" {
+		list, hm := st.w.Exposures(st.high, depFilter, after, limit)
+		for _, e := range list {
+			out = append(out, toExposure(e))
+		}
+		more = hm
+	} else {
+		// a team without a filter: walk the global order, keeping its own deployments' rows
+		const page = 500
+		cursor := after
+		for done := false; !done; {
+			list, hm := st.w.Exposures(st.high, "", cursor, page)
+			for _, e := range list {
+				if team, found := st.w.TeamOf(e.DeploymentID); !found || "team:"+team != caller {
+					continue
+				}
+				if len(out) == limit {
+					more, done = true, true
+					break
+				}
+				out = append(out, toExposure(e))
+			}
+			if !hm || len(list) == 0 {
+				done = true
+			} else {
+				last := list[len(list)-1]
+				cursor = &[2]string{last.DeploymentID, last.AdvisoryID}
+			}
+		}
+	}
+	return ok200(map[string]any{"exposures": out, "has_more": more})
+}
+
+// ---- test endpoints -----------------------------------------------------------------------
+
+func (s *server) testReset(r *http.Request) reply {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil || len(body) > maxBody {
+		return fail("validation_failed", "invalid request body")
+	}
+	raw, ok := parseJSON(body)
+	if !ok {
+		return fail("validation_failed", "invalid request body")
+	}
+	doc, ok := parseReset(raw)
+	if !ok {
+		return fail("validation_failed", "invalid reset body")
+	}
+	st, err := stateFromReset(raw, doc)
+	if err != nil {
+		return fail("validation_failed", "invalid reset body")
+	}
+	return s.install(st)
+}
+
+func (s *server) testImport(r *http.Request) reply {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<30))
+	if err != nil {
+		return fail("validation_failed", "invalid request body")
+	}
+	st, err := loadState(body)
+	if err != nil {
+		return fail("validation_failed", "not a state document of this service")
+	}
+	return s.install(st)
+}
+
+// install makes st the live state, durably: snapshot first, then the swap.
+func (s *server) install(st *state) reply {
+	snap, err := st.marshal()
+	if err != nil {
+		return fail("internal_error", "cannot snapshot state")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.st.rotate(snap); err != nil {
+		return fail("internal_error", "storage failure")
+	}
+	s.cur = st
+	return reply{status: http.StatusNoContent}
+}
+
+func (s *server) testExport() reply {
+	s.mu.RLock()
+	b, err := s.cur.marshal()
+	seq := s.st.position()
+	s.mu.RUnlock()
+	if err != nil {
+		return fail("internal_error", "cannot export state")
+	}
+	return reply{status: 200, body: b, seq: seq}
+}
+
+var _ = engine.New
