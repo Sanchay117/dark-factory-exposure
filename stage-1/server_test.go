@@ -158,6 +158,21 @@ func TestRestartAndTransfer(t *testing.T) {
 	r.want(422, "validation_failed", "POST", "/_test/import", "", "", `{"format":"other"}`)
 	r.want(422, "validation_failed", "POST", "/_test/import", "", "", `garbage`)
 	r.want(200, `"day":0`, "GET", "/summary", "oo", "", "")
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(exported), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for key := range doc {
+		cut := map[string]json.RawMessage{}
+		for k, v := range doc {
+			if k != key {
+				cut[k] = v
+			}
+		}
+		b, _ := json.Marshal(cut)
+		r.want(422, "validation_failed", "POST", "/_test/import", "", "", string(b))
+	}
+	r.want(200, `"day":0`, "GET", "/summary", "oo", "", "")
 	r.want(204, "", "POST", "/_test/import", "", "", exported)
 	r.want(200, `"day":7`, "GET", "/summary", "oo", "", "")
 	r.want(409, "already_planned", "POST", "/plans", "oo", "p9", `{"day":7,"slots":3}`)

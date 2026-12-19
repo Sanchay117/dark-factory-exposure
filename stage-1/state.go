@@ -156,7 +156,7 @@ type stateDoc struct {
 	Reset   json.RawMessage   `json:"reset"`
 	Tokens  map[string]string `json:"tokens"`
 	Held    []string          `json:"held_tokens"`
-	Day     int               `json:"day"`
+	Day     *int              `json:"day"`
 	Idem    []idemDoc         `json:"idempotency"`
 	Engine  json.RawMessage   `json:"engine"`
 }
@@ -176,7 +176,7 @@ func (st *state) marshal() ([]byte, error) {
 		return nil, err
 	}
 	doc := stateDoc{Format: stateFormat, Version: stateVersion, Reset: st.reset,
-		Tokens: st.tokenOf, Day: st.high, Engine: eng}
+		Tokens: st.tokenOf, Day: &st.high, Engine: eng}
 	doc.Held = make([]string, 0, len(st.held))
 	for t := range st.held {
 		doc.Held = append(doc.Held, t)
@@ -209,7 +209,7 @@ func loadState(b []byte) (*state, error) {
 	if _, err := dec.Token(); err == nil {
 		return nil, errBadState
 	}
-	if doc.Format != stateFormat || doc.Version != stateVersion || doc.Day < 0 || doc.Day > maxDay ||
+	if doc.Format != stateFormat || doc.Version != stateVersion || doc.Day == nil || *doc.Day < 0 || *doc.Day > maxDay ||
 		len(doc.Engine) == 0 || doc.Tokens == nil || doc.Held == nil || doc.Idem == nil {
 		return nil, errBadState
 	}
@@ -262,7 +262,7 @@ func loadState(b []byte) (*state, error) {
 		st.byToken[tok] = caller
 	}
 	st.held = held
-	st.high = doc.Day
+	st.high = *doc.Day
 	for _, e := range doc.Idem {
 		if !validCaller(st, e.Caller) || e.Key == "" || len(e.Key) > 200 ||
 			e.Status < 200 || e.Status > 599 || !json.Valid(e.Response) || e.Path == "" {
