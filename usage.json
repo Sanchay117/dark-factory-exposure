@@ -1,0 +1,24 @@
+{
+  "workspace": "/Users/sanchaysingh/Desktop/Hackathons/dark-factory-hackathon/band-work/final-run",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 902,
+      "cache_write": 5277561,
+      "cache_read": 80148262,
+      "output": 471542,
+      "first": "2026-12-19T19:32:00.212Z",
+      "last": "2026-12-19T21:54:35.327Z",
+      "sessions": 3
+    },
+    "claude-opus-5-5": {
+      "input": 444,
+      "cache_write": 2451291,
+      "cache_read": 61678684,
+      "output": 311994,
+      "first": "2026-12-19T19:33:05.524Z",
+      "last": "2026-12-19T21:54:24.381Z",
+      "sessions": 1
+    }
+  }
+}
