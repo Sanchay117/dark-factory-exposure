@@ -1,23 +1,25 @@
 # Four-Seat Spec-First Dark Factory (Exposure Track)
 
-An autonomous, generic four-seat software factory running in **Band Desktop** (`@lead`, `@core`, `@engine`, `@verifier`) that built, optimized, and independently audited **Stages 1, 2, and 3** of the **Exposure** track in pure Go standard library (`8,281` lines across `stage-3/`), with zero hand-written code inside any `stage-N/` folder.
+An autonomous four-seat software factory running in **Band Desktop** (`@lead`, `@core`, `@engine`, `@verifier`) that built, optimized, and independently audited **Stages 1, 2, and 3** of the **Exposure** track in Go (`8,281` total lines in `stage-3/`: `5,000` production Go, `2,012` Go tests, `844` Go benchmark harness, `413` inline HTML/CSS/JS, `12` Dockerfile), with zero hand-written code inside any `stage-N/` folder.
 
 - **Team:** Sanchay Singh (solo builder, Band handle `sanchay072`)
 - **Track:** `exposure`
 - **Completed stages:** `stage-1/`, `stage-2/`, `stage-3/` (all verified in `--mode isolated`, zero overshoot)
 - **Frozen stage revisions:** Stage 1 [`0c9950a`](stage-1/), Stage 2 [`b814c44`](stage-2/), Stage 3 [`3fbb1b6`](stage-3/)
-- **Measured factory spend:** `$56.76` (`$25.93` across 3 `claude-sonnet-5-5` seats + `$30.83` on 1 `claude-opus-5-5` seat, verbatim from [`usage.json`](usage.json), `model_flags: ""`)
-- **Measured delivery time:** `2h 21m 32s` across agent messages (`19:32:55Z` to `21:54:27Z` in [`room.json`](room.json))
+- **Measured factory spend:** `$56.76` (`$25.93` across 3 `claude-sonnet-5-5` seats + `$30.83` on 1 `claude-opus-5-5` seat, verbatim from [`usage.json`](usage.json); `harness.usage.review()` returns `model_flags: ""`)
+- **Measured delivery time:** `2h 20m 54s` from Stage 1 handoff (`19:32:55Z`) to Stage 3 freeze (`21:53:49Z`); `2h 21m 32s` across all agent text messages in [`room.json`](room.json) (`19:32:55Z` to `21:54:27Z`, including 38 seconds of Stage 4 handoff/copy before stopping)
 
 ## Verified Results Summary
 
-| Stage | Frozen Commit | Isolated Harness (`--mode isolated`) | Independent Black-Box Audit (`@verifier`) | Mean Loss vs. Baseline (`world_N` bench) | Max Plan Latency | Container RAM |
-|---|---|---|---|---|---|---|
-| **Stage 1** | `0c9950a` | `claimed stage: 1` (8/8, 0 overshoot) | `1,158` API + `25` `kill -9` durability (`~53k` writes, 0 lost) | **0.454x** (**54.6% lower**, 10 quarters) | `1.34 ms` | `45 MB` |
-| **Stage 2** | `b814c44` | `claimed stage: 2` (8/8 + 12/12, 0 overshoot) | `2,955` Stage 2 + `1,158` Stage 1 + `133` Chromium UI + `27` durability + `13` upgrade | **0.360x** (**64.0% lower**, 10 quarters) | `1.72 ms` | `49 MB` |
-| **Stage 3** | `3fbb1b6` | `claimed stage: 3` (8/8 + 12/12 + 6/6, 0 overshoot) | `1,296` Stage 3 + `4,246` regressions + `530` brute-force dep worlds + `736` durability + `37` upgrades | **0.367x** (**63.3% lower**, 18 quarters; up to **74.5% lower** on `shared-largest-303`) | `82.5 ms` | `345 MB` |
+All black-box verification figures below come verbatim from `@verifier`'s independent Docker runs recorded inside [`room.json`](room.json); `@engine`'s 38-quarter in-process benchmark can also be reproduced directly via `go run ./engine/cmd/bench` inside each `stage-N/` folder.
 
-Across all three stages, `@verifier` executed **6,845+ independent spec-derived checks** beyond the shipped 3% to 9% sample tests, caught and drove fixes for **3 code/test defects plus 1 untracked build artifact**, and verified the `/dashboard` web UI in headless Chromium at both `1440x900` desktop and `375x812` mobile with zero external network requests.
+| Stage | Frozen Commit | Isolated Harness (`--mode isolated`) | `@verifier` Independent Docker Audit (0 Failures) | `@verifier` Docker HTTP Loss vs. Baseline (`room.json`) | `@engine` In-Process Bench (`go run ./engine/cmd/bench`) | Container RAM |
+|---|---|---|---|---|---|---|
+| **Stage 1** | `0c9950a` | `claimed stage: 1` (8/8, 0 overshoot) | `1,158` API + `25` `kill -9` durability (`~53k` writes, 0 lost) | **43.2% to 63.3% lower** (7 quarters; worst HTTP `55 ms`) | **0.454x** (`-54.6%`, 10 quarters; max plan `1.34 ms`) | `45 MB` |
+| **Stage 2** | `b814c44` | `claimed stage: 2` (8/8 + 12/12, 0 overshoot) | `2,955` S2 + `1,158` S1 + `133` Chromium UI + `27` durability + `13` upgrade (`4,286` total) | **54.0% to 69.8% lower** (7 quarters; worst HTTP `16 ms`) | **0.360x** (`-64.0%`, 10 quarters; max plan `1.72 ms`) | `49 MB` |
+| **Stage 3** | `3fbb1b6` | `claimed stage: 3` (8/8 + 12/12 + 6/6, 0 overshoot) | `1,296` S3 + `4,246` S1/S2/UI regressions + `530` brute-force dep worlds + `736` durability + `37` upgrades (**`6,845` cumulative**) | **51.5% to 80.3% lower** (8 quarters; worst HTTP `61 ms`) | **0.367x** (`-63.3%`, 18 quarters, up to `-74.5%`; max parallel bench `82.5 ms`) | `345 MB` |
+
+Across Stages 1 to 3, `@verifier` caught **3 code/test defects** that changed frozen stage commits (`c9b63f9` Stage 1 import schema validation, `b814c44` Stage 2 blocking `POST /freezes` check-order override after `@core` pushed back, and `3fbb1b6` Stage 3 `-race` test fix) plus **1 pre-GO hygiene catch** (`@core` flagged an untracked `stage-3/engine.test` binary deleted by `@engine` in 9 seconds).
 
 ## How to Read This Repository
 
@@ -25,7 +27,7 @@ Across all three stages, `@verifier` executed **6,845+ independent spec-derived 
 .
 ├── README.md        This overview, verified results, and verification commands
 ├── FACTORY.md       Complete stand-up guide, design rationale, costs, practice lessons, and catches
-├── mandates/        100% generic seat mandates matching room.json (zero track vocabulary)
+├── mandates/        Generic seat mandates matching room.json (zero Exposure vocabulary tokens)
 │   ├── lead.md      Coordinator and architect (Claude Code, claude-sonnet-5-5, high)
 │   ├── core.md      API, auth, validation, WAL durability, Docker, UI (Claude Code, claude-sonnet-5-5, high)
 │   ├── engine.md    Domain rules, version parsers, dependency solver, planner (Claude Code, claude-opus-5-5, high)
@@ -61,6 +63,6 @@ docker run --rm -p 8080:8080 -e PORT=8080 exposure-s3
 
 ## Honest Limits and Transparency
 
-- **Stopped cleanly after Stage 3:** All four Band seats were stopped immediately after Stage 3 froze at `3fbb1b6` because `$56.76` had been spent on the final run (plus `$24.42` on pre-submission toy and practice runs) and only `$7` remained on the Anthropic API balance. Stage 4 was not built. A 16-second unstarted `stage-4/` folder copy (`2043689`, identical to `stage-3/`) landed before `band stop --all` completed; it was removed cleanly in forward commit `240ec93` without rewriting Git history.
-- **Single infrastructure resume ping during Stage 3:** At `2026-12-19T20:38:40Z`, `@engine` and `@verifier` hit Anthropic `API Error: 400 You have reached your specified API usage limits`. After raising the billing limit 4 minutes later, one 10-word infrastructure message (`API billing limit increased after the 400 error; please resume.`) was sent to `@engine` at `20:43:47Z` with zero design hints, review feedback, or task steering.
-- **Host instruction files:** Two tiny generic host-level files existed outside `mandates/` during the run (`~/.claude/CLAUDE.md`, 4 generic shell tool-usage lines, and the parent directory's `AGENTS.md` stating not to use em dashes). Both are completely track-agnostic and disclosed verbatim in [`FACTORY.md`](FACTORY.md).
+- **Stopped cleanly after Stage 3:** After `$56.76` was spent on this submitted run (plus `$24.42` on separate toy and practice runs), only `$7` remained on the Anthropic API balance, so Stage 4 was not built. Between Stage 3 freeze (`21:53:49Z`) and stopping all Band seats (`21:54:36Z`), `@lead` read `stage-4.md` and dispatched Stage 4 (`21:53:49Z` and `21:54:19Z`), and `@core` committed an unstarted `stage-4/` copy of frozen `stage-3/` (`2043689` at `21:54:24Z`). That unstarted folder was removed cleanly in forward commit `240ec93` without rewriting Git history.
+- **Single infrastructure resume ping during Stage 3:** At `2026-12-19T20:38:41Z`, `@engine` and `@verifier` both hit Anthropic `API Error: 400 You have reached your specified API usage limits`. After raising the billing cap **5 minutes 6 seconds** later, one 10-word infrastructure message (`API billing limit increased after the 400 error; please resume.`) was sent to `@engine` at `20:43:47Z` with zero design hints, review feedback, or task steering (`@verifier` resumed when `@lead` sent Stage 3 `GO` at `21:17:42Z`).
+- **Host instruction files:** Two small track-agnostic host files existed outside `mandates/` during the run (`~/.claude/CLAUDE.md` and parent `AGENTS.md`). Both are reproduced verbatim in [`FACTORY.md`](FACTORY.md).
