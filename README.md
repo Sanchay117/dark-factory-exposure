@@ -4,6 +4,7 @@ An autonomous four-seat software factory running in **Band Desktop** (`@lead`, `
 
 - **Team:** Sanchay Singh (solo builder, Band handle `sanchay072`)
 - **Track:** `exposure`
+- **Demo video:** https://youtu.be/kl-6ouXu90k
 - **Completed stages:** `stage-1/`, `stage-2/`, `stage-3/` (all verified in `--mode isolated`, zero overshoot)
 - **Frozen stage revisions:** Stage 1 [`0c9950a`](stage-1/), Stage 2 [`b814c44`](stage-2/), Stage 3 [`3fbb1b6`](stage-3/)
 - **Measured factory spend:** `$56.76` (`$25.93` across 3 `claude-sonnet-5-5` seats + `$30.83` on 1 `claude-opus-5-5` seat, verbatim from [`usage.json`](usage.json); `harness.usage.review()` returns `model_flags: ""`)
